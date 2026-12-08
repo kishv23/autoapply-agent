@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AutoApply</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<div class="shell">
+  <aside class="side">
+    <div class="brand"><span class="mark">A</span><div><b>AutoApply</b><small>Kishore's job engine</small></div></div>
+    <nav id="nav">
+      <a href="#/jobs" data-r="jobs"><i>⌕</i>Jobs<span class="badge good" id="b-jobs"></span></a>
+      <a href="#/overview" data-r="overview"><i>◎</i>Overview</a>
+      <a href="#/accounts" data-r="accounts"><i>⇆</i>Accounts<span class="badge" id="b-accounts"></span></a>
+      <a href="#/sites" data-r="sites"><i>⊕</i>Job sites</a>
+      <a href="#/queue" data-r="queue"><i>☰</i>Queue<span class="badge warn" id="b-queue"></span></a>
+      <a href="#/tracker" data-r="tracker"><i>✓</i>Sent tracker<span class="badge good" id="b-sent"></span></a>
+      <a href="#/applications" data-r="applications"><i>▤</i>Applications</a>
+      <a href="#/questions" data-r="questions"><i>?</i>Questions<span class="badge warn" id="b-questions"></span></a>
+      <a href="#/careers" data-r="careers"><i>⌂</i>Career pages</a>
+      <a href="#/replies" data-r="replies"><i>✉</i>Replies<span class="badge good" id="b-replies"></span></a>
+      <a href="#/leads" data-r="leads"><i>☆</i>Hiring posts</a>
+      <a href="#/keys" data-r="keys"><i>⚿</i>API keys<span class="badge warn" id="b-keys"></span></a>
+      <a href="#/settings" data-r="settings"><i>⚙</i>Settings</a>
+    </nav>
+    <div class="side-foot" id="side-foot"></div>
+  </aside>
+  <main>
+    <header class="top">
+      <h1 id="page-title">Jobs</h1>
+      <div class="top-actions">
+        <span class="pill" id="dry-pill" hidden>Dry run: forms are filled, never submitted</span>
+        <div class="menu">
+          <button class="btn ghost" id="run-btn">Run now ▾</button>
+          <div class="menu-list" id="run-menu" hidden>
+            <button data-run="discover">Find jobs (boards + career feeds)</button>
+            <button data-run="career_pages">Scan career pages</button>
+            <button data-run="portals">Search Internshala / Wellfound / Unstop / Cutshort</button>
+            <button data-run="score">Score new jobs</button>
+            <button data-run="apply">Apply to queued jobs now</button>
+            <button data-run="apply_dry">Dry run: fill 2 forms, don't submit</button>
+            <button data-run="check_accounts">Check portal logins</button>
+            <button data-run="inbox">Check inbox for replies</button>
+          </div>
+        </div>
+        <button class="btn warn sm" id="ask-pill" hidden title="The agent is waiting for an answer from you"></button>
+        <button class="btn super" id="super-btn" title="Apply to today's whole limit in one go: hurdles are set aside, the next job goes">Apply to today's jobs</button>
+      </div>
+    </header>
+    <div class="captcha-bar" id="captcha-bar" hidden></div>
+    <div class="key-bar" id="key-bar" hidden></div>
+    <div class="live" id="live" hidden></div>
+    <div class="taskbar" id="taskbar" hidden></div>
+    <section id="view" class="view"></section>
+  </main>
+</div>
+<aside class="drawer" id="drawer" hidden><div class="drawer-inner" id="drawer-inner"></div></aside>
+<div class="scrim" id="scrim" hidden></div>
+<div class="modal-wrap" id="modal" hidden><div class="modal" id="modal-inner"></div></div>
+<div class="modal-wrap" id="ask-wrap" hidden><div class="modal" id="ask-inner"></div></div>
+<input type="file" id="resume-file" accept="application/pdf" hidden>
+<div class="toasts" id="toasts"></div>
+<script src="/app.js"></script>
+</body>
+</html>
