@@ -1,0 +1,45 @@
+{
+  "manifest_version": 3,
+  "name": "AutoApply agent",
+  "version": "2.0.1",
+  "description": "Applies to jobs in your own Edge/Chrome window, using your logins. Talks only to your local AutoApply engine (localhost:8600).",
+  "permissions": [
+    "tabs",
+    "scripting",
+    "storage",
+    "alarms",
+    "notifications",
+    "cookies"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "exclude_matches": [
+        "http://localhost:8600/*",
+        "http://127.0.0.1:8600/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ],
+  "action": {
+    "default_title": "AutoApply agent",
+    "default_popup": "popup.html",
+    "default_icon": "icon.png"
+  },
+  "icons": {
+    "128": "icon.png"
+  }
+}
