@@ -1,0 +1,80 @@
+# Copy this file to data/answers.yaml and fill in your own answers (a fresh install copies it for you).
+# The agent only uses facts from here and your resume: it never makes up personal details.
+
+# ============================================================
+# Answer bank: the bot ONLY uses facts from here + profile.json.
+# Fill every line marked TODO before Day 1. If a form asks something
+# that isn't covered here, the job goes to "Needs you" instead of guessing.
+# ============================================================
+
+first_name: "TODO"
+last_name: "TODO"
+full_name: "TODO"
+# The ONE inbox the tracker watches. Must match the email printed on your resume.pdf.
+email: "TODO"
+phone: "TODO"
+phone_country_code: "TODO"
+city: "TODO"
+state: "TODO"
+country: "TODO"
+current_location: "TODO"
+linkedin: "TODO"
+github: "TODO"
+portfolio: "TODO"                      # optional: personal site or demo link
+
+school: "TODO"
+degree: "TODO"
+major: "TODO"
+graduation_year: "TODO"
+graduation_month: "TODO"
+cgpa: "TODO"
+
+# Work authorization
+citizenship: "TODO"
+authorized_to_work_in_india: "TODO"
+authorized_to_work_in_us: "TODO"
+requires_sponsorship_us: "TODO"
+authorized_to_work_in_eu_uk: "TODO"
+open_to_remote_from_india_for_global_company: "TODO"
+
+# Availability
+currently_employed: "TODO"
+available_from: "TODO"
+notice_period: "TODO"
+internship_duration_available: "TODO"
+can_work_full_time_hours: "TODO"
+willing_to_relocate_in_india: "TODO"
+willing_to_work_us_time_zone_overlap: "TODO"
+
+# Compensation (leave numbers as text, include currency)
+current_ctc_or_stipend: "TODO"
+expected_stipend_internship: "TODO"
+expected_ctc_full_time_india: "TODO"
+expected_salary_remote_usd: "TODO"
+
+years_of_experience: "TODO"
+how_did_you_hear: "TODO"
+
+# Voluntary self-identification (EEO): safe default is to decline
+gender: "TODO"
+race_ethnicity: "TODO"
+veteran_status: "TODO"
+disability_status: "TODO"
+
+# Short reusable pitch (the bot adapts this per job; it never invents facts)
+pitch: |
+  TODO
+why_this_company_rule: |
+  TODO
+# Same figures in the units Indian portals ask for (Naukri asks "in Lacs per annum")
+current_ctc_lpa: "TODO"                 # in lakhs per year, e.g. 3.6
+expected_ctc_lpa: "TODO"                # in lakhs per year, one number
+expected_stipend_monthly_inr: "TODO"
+current_stipend_monthly_inr: "TODO"
+notice_period_days: "TODO"
+total_experience_years: "TODO"            # full-time years; internships alone usually count as 0
+relevant_experience_years: "TODO"
+current_company: "TODO"
+current_designation: "TODO"
+
+resume_link: "TODO"
