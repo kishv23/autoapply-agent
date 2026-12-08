@@ -1,0 +1,15 @@
+.env
+.venv/
+__pycache__/
+data/*.db
+data/browser_profile/
+data/screenshots/
+data/gmail_credentials.json
+data/gmail_token.json
+data/hiring_post_leads.csv
+# your own data never leaves the laptop: database, resume, answers, Gmail tokens, browser profiles
+data/*
+!data/.gitkeep
+!data/answers.example.yaml
+.pytest_cache/
+*.log
