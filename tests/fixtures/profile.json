@@ -1,0 +1,47 @@
+{
+  "name": "Asha Rao",
+  "first_name": "Asha",
+  "last_name": "Rao",
+  "location": "Pune, Maharashtra, India",
+  "headline": "AI / GTM engineering student building automation agents",
+  "education": {
+    "degree": "B.Tech, Computer Engineering",
+    "school": "Example Institute of Technology",
+    "years": "2023 - 2027",
+    "cgpa": "8.4/10"
+  },
+  "total_internship_months": 12,
+  "experience": [
+    {
+      "company": "Example Labs",
+      "role": "Product & GTM Intern",
+      "dates": "Jan 2026 - Dec 2026",
+      "highlights": [
+        "Built an outbound automation agent",
+        "Ran product experiments with founders"
+      ]
+    }
+  ],
+  "skills": [
+    "Python",
+    "JavaScript",
+    "SQL",
+    "LLM agents",
+    "CRM automation"
+  ],
+  "projects": [
+    {
+      "name": "Lead scorer",
+      "summary": "Scores inbound leads with an LLM"
+    }
+  ],
+  "achievements": [
+    "Hackathon finalist"
+  ],
+  "target_roles": [
+    "GTM engineer",
+    "product intern",
+    "AI engineer intern"
+  ],
+  "seniority": "fresher"
+}
