@@ -1,0 +1,226 @@
+# ============================================================
+# AutoApply config — edit this file, not the code.
+# ============================================================
+
+timezone: Asia/Kolkata
+
+llm:
+  # Two "slots": fast = job scoring, email sorting, card parsing (many small calls)
+  #              smart = the applying agent (reads screenshots, writes answers)
+  # Each slot can use any OpenAI-compatible provider. Pick one block per slot and put its key in .env.
+  #   OpenAI : base_url: https://api.openai.com/v1                              key_env: OPENAI_API_KEY
+  #   Gemini : base_url: https://generativelanguage.googleapis.com/v1beta/openai/ key_env: GEMINI_API_KEY  (free tier)
+  #   Groq   : base_url: https://api.groq.com/openai/v1                         key_env: GROQ_API_KEY    (free tier)
+  #   OpenRouter: base_url: https://openrouter.ai/api/v1                         key_env: OPENROUTER_API_KEY (":free" models)
+  #   Ollama (local, free): base_url: http://localhost:11434/v1                  key_env: OLLAMA_API_KEY (any text)
+  # Model names change often: copy the exact current name from the provider's model list.
+  # When a model hits its free daily/minute quota, the bot moves to the next entry in `fallbacks`.
+  # Free-tier numbers for your Google project (AI Studio -> Rate limit, checked 2026-12-07):
+  #   gemini-3.5-flash-lite 15/min 500/day | gemma-4-31b-it 30/min 14.4K/day (16K tokens/min) | gemini-3.x-flash 20/day
+  fast:
+    base_url: https://api.groq.com/openai/v1
+    key_env: GROQ_API_KEY
+    model: openai/gpt-oss-120b
+    fallbacks:
+      - {base_url: "https://api.groq.com/openai/v1", key_env: GROQ_API_KEY, model: openai/gpt-oss-20b}
+      - {base_url: "https://generativelanguage.googleapis.com/v1beta/openai/", key_env: GEMINI_API_KEY, model: gemini-3.1-flash-lite}
+  smart:
+    base_url: https://generativelanguage.googleapis.com/v1beta/openai/
+    key_env: GEMINI_API_KEY
+    model: gemini-3.5-flash-lite
+    fallbacks:
+      - {base_url: "https://generativelanguage.googleapis.com/v1beta/openai/", key_env: GEMINI_API_KEY, model: gemma-4-31b-it}
+      - {base_url: "https://api.groq.com/openai/v1", key_env: GROQ_API_KEY, model: qwen/qwen3.8-27b}
+  max_calls_per_minute: 12         # stay under free-tier per-minute limits
+
+# ---------- What to look for ----------
+search:
+  keywords:
+    - GTM engineer
+    - GTM engineering intern
+    - go-to-market engineer
+    - growth engineer intern
+    - AI engineer intern
+    - product intern
+    - associate product manager
+    - APM intern
+    - founder's office
+    - revenue operations intern
+    - sales operations intern
+    - marketing automation intern
+  # A job title must contain at least one of these (case-insensitive) to be kept
+  title_must_include_any:
+    - gtm
+    - go-to-market
+    - go to market
+    - growth
+    - product
+    - apm
+    - founder
+    - revops
+    - revenue operations
+    - sales operations
+    - marketing automation
+    - ai engineer
+    - ml engineer
+    - machine learning
+    - llm
+    - agent
+    - automation
+    - solutions engineer
+  # Drop titles containing any of these
+  title_exclude_any:
+    - design intern        # product DESIGN / UI-UX roles are a different career track
+    - designer
+    - ui/ux
+    - ux intern
+    - graphic
+    - senior
+    - sr.
+    - "sr "
+    - staff
+    - principal
+    - director
+    - head of
+    - vp
+    - vice president
+    - lead
+    - manager ii
+    - " iii"
+  max_years_experience: 1
+  auto_refresh_minutes: 360   # opening Jobs searches again if the last search is older than this (saves Serper credits)
+  hours_old: 72            # only jobs posted in the last 3 days
+  results_per_search: 25
+
+  # Location rule: India = onsite/hybrid/remote all fine. Outside India = remote only.
+  locations:
+    - name: India
+      location: India
+      is_remote: false
+      country_indeed: India
+      sites: [linkedin, indeed, naukri, google]
+    - name: Remote worldwide
+      location: Worldwide
+      is_remote: true
+      country_indeed: USA
+      sites: [linkedin, indeed, google]
+
+# ---------- Scoring ----------
+scoring:
+  ai_gate: false           # false = no AI "fit" judgement: every fresher job matching your roles is applied to
+  min_score: 65            # (only used when ai_gate: true) jobs scoring >= this get queued
+  max_jd_chars: 6000
+
+# ---------- Warm-up ramp ----------
+ramp:
+  start_date: 2026-12-07   # day 1 of the ramp
+  daily_targets: [12, 45, 90, 150]   # day 1 (7 Dec) 12, today 45, tomorrow 90, then 150 a day
+  approval_days: 0         # 0 = hands-off (matches go out automatically when Auto-apply is ON); 3 = approve each job for 3 days
+  # Hard caps per channel per day, no matter what the ramp says
+  # Daily ATTEMPT caps per site (failures count too)
+  channel_caps:
+    greenhouse: 60
+    lever: 40
+    ashby: 40
+    linkedin: 15
+    naukri: 15
+    internshala: 25
+    wellfound: 15
+    unstop: 15
+    cutshort: 15
+    other: 30
+  working_hours: [0, 24]   # [0, 24] = any time of day; e.g. [10, 20] = only 10:00-20:00 (Settings -> Applying hours)
+  delay_seconds: [5, 20]   # pause between two applications on career pages (LinkedIn/Naukri use slow_sites_delay)
+  slow_sites_delay: [60, 180]
+
+# ---------- Applying ----------
+apply:
+  # Sites the agent applies on by itself (you must be logged in to the portals: `python -m autoapply login`).
+  # Anything not listed (e.g. workday) goes to "Needs you". Remove a site to make it manual.
+  team: {careers: 4, portal: 1}   # agents working at once: careers pages in parallel; job portals one at a time
+  per_company_limit: 2     # at most this many roles at one company in 30 days (best matches first); more looks like spam
+  auto_sites: all          # all = every site in autoapply/sources.py (job portals + careers-page systems) + "other"
+  manual_sites: [workday, icims, successfactors, taleo]   # need an account per company: they go to Needs you
+  max_steps: 30            # give up on one application after this many screens
+  mode: extension          # extension = apply in YOUR Edge window (new tab per job, your logins) via the AutoApply extension
+  show_cursor: true        # a visible pointer on the agent's tabs shows what it is doing
+                           # browser   = the agent's own separate browser window (needs Accounts > Connect)
+  browser: msedge          # (browser mode only) msedge = Microsoft Edge, chrome = Google Chrome
+  parallel: 1              # 1 = one window, each application in a new tab; 3 = career pages 3 at a time (3 windows, faster)
+  use_vision: true         # send a small screenshot each step (better on tricky pages)
+  agent_smart_model: true  # true = model_smart for the agent (best quality); false = model_fast (cheapest)
+  resume_pdf: data/resume.pdf
+  headless: false          # keep false: you can watch it, and it looks human
+  dry_run: false           # true = fill forms + screenshot, but never click submit
+  page_timeout_ms: 45000
+  captcha_wait_seconds: 300   # (agent-window mode) how long the agent waits for you to solve a CAPTCHA
+  ask_wait_seconds: 120       # (Edge mode) a dashboard pop-up (question / CAPTCHA code) waits this long for your answer;
+                              # then the job waits in Queue > Needs you (your answer still finishes it) and the agent goes on
+  captcha_handoff_seconds: 25 # (Edge mode) checks that clear by themselves get this long; then the job waits for you in
+                              # Queue > Needs you with its tab left open, and the agent goes on with the next job
+
+# ---------- Job portals searched in the logged-in bot browser ----------
+# {kw} = keyword with spaces, {kw_dash} = keyword-with-dashes, {kw_plus} = keyword+with+pluses.
+# If a site changes its URLs, fix them here; detail_pattern = regex that job/internship links match.
+portals:
+  max_new_per_site: 30
+  sites:
+    internshala:
+      search_urls:
+        - https://internshala.com/internships/keywords-{kw_dash}/
+        - https://internshala.com/jobs/keywords-{kw_dash}/
+      detail_pattern: internshala\.com/(internship|job)/detail/
+    wellfound:
+      search_urls: ["https://wellfound.com/jobs?keywords={kw_plus}"]
+      detail_pattern: wellfound\.com/jobs/\d+
+    unstop:
+      search_urls: ["https://unstop.com/jobs?searchTerm={kw_plus}", "https://unstop.com/internships?searchTerm={kw_plus}"]
+      detail_pattern: unstop\.com/(jobs|internships)/[a-z0-9-]+-\d+
+    cutshort:
+      search_urls: ["https://cutshort.io/jobs?keyword={kw_plus}"]
+      detail_pattern: cutshort\.io/job/
+  keywords: [GTM engineer, product intern, AI engineer intern, founder's office, growth intern, product management]
+
+# ---------- Portal accounts (dashboard -> Accounts tab) ----------
+# connect_mode: auto = your normal Chrome window for signing in (works with "Continue with Google"/SSO),
+#               controlled = a bot-controlled window that detects the login by itself (no SSO with Google).
+connect_mode: auto
+# login: page opened when you click Connect. check: a members-only page; if it bounces to a login page or asks
+# for a password, you're logged out. cookie: optional name of the site's sign-in cookie (extra evidence).
+connections:
+  linkedin:    {name: LinkedIn,    login: "https://www.linkedin.com/login", check: "https://www.linkedin.com/feed/", cookie: li_at, domain: linkedin.com, signed_in_text: "Start a post|My Network|Messaging"}
+  naukri:      {name: Naukri,      login: "https://www.naukri.com/nlogin/login", check: "https://www.naukri.com/mnjuser/homepage", domain: naukri.com}
+  internshala: {name: Internshala, login: "https://internshala.com/login/student", check: "https://internshala.com/student/dashboard", domain: internshala.com}
+  wellfound:   {name: Wellfound,   login: "https://wellfound.com/login", check: "https://wellfound.com/jobs/applications", domain: wellfound.com}
+  unstop:      {name: Unstop,      login: "https://unstop.com/auth/login", check: "https://unstop.com/user/profile", domain: unstop.com}
+  cutshort:    {name: Cutshort,    login: "https://cutshort.io/login", check: "https://cutshort.io/profile", domain: cutshort.io}
+
+# ---------- Role search on company career pages worldwide (needs SERPER_API_KEY) ----------
+# Each role = ~20 Google queries (one per career platform). Serper's free tier covers about 125 role searches.
+role_search:
+  default_roles: [GTM engineer, AI engineer intern, product intern, founder's office, associate product manager,
+                  growth intern, revops intern, GTM engineering intern]
+  refresh_hours: 20          # re-search each saved role at most this often
+
+# ---------- Inbox ----------
+inbox:
+  accounts: [you@example.com, you.jobs@example.com]   # every inbox tracked: resume email + job-portal email
+  gmail_query: "newer_than:3d -from:me -category:promotions -category:social"
+  alert_on: [interview, offer, assessment, recruiter_outreach]
+
+# ---------- LinkedIn hiring posts ----------
+hiring_posts:
+  lookback: qdr:w          # Google time filter: qdr:d = day, qdr:w = week
+  results_per_query: 20
+
+# Firecrawl (optional, firecrawl.dev): reads careers pages the agent's own browser can't, and searches when Serper
+# runs out. Free plan = 1,000 credits a month; 30 a day keeps it inside the month.
+firecrawl:
+  credits_per_day: 30
+
+# Quality first: the agents apply to the jobs most likely to reply, and skip weak fits.
+quality:
+  applications_per_day: 45
+  interviews_per_week: 21   # your goal (shown on the Overview)
+  min_fit: 45               # the Prepper skips a job scoring below this for your profile, or with a hard mismatch
+  max_age_days: 45          # postings older than this are skipped
