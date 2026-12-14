@@ -23,6 +23,10 @@ function toast(msg, bad = false) {
   const t = document.createElement("div"); t.className = "toast" + (bad ? " bad" : ""); t.textContent = msg;
   $("#toasts").appendChild(t); setTimeout(() => t.remove(), 4200);
 }
+function toastLong(msg, bad = false) {          // stays up longer: what Fix did, and what's left for you
+  const t = document.createElement("div"); t.className = "toast" + (bad ? " bad" : ""); t.textContent = msg;
+  $("#toasts").appendChild(t); setTimeout(() => t.remove(), bad ? 20000 : 9000);
+}
 async function act(path, body, okMsg) {
   try { const r = await api(path, body || {}); if (okMsg) toast(okMsg);
     const t = r && (r.task || (r.id && r.status ? r : null)); if (t && t.id) watching.add(t.id);
@@ -86,7 +90,7 @@ function viewLinks(j) {
 
 /* ------------------------------------------------------------------ state + polling */
 let OV = null, route = "jobs", logN = 0, LOGS = [], pageTimer = null;
-const filters = {apps: {status: "", q: "", site: ""}, jobs: {view: "matched", q: "", source: "", remote: ""}, queue: "approve"};
+const filters = {apps: {status: "", q: "", site: ""}, jobs: {view: "next", q: "", source: "", remote: ""}, queue: "approve"};
 
 async function loadOverview() {
   try {
@@ -100,7 +104,7 @@ async function loadOverview() {
     paintSuper();
     $("#b-jobs").textContent = OV.jobs.matches || "";   // same number as "Matches for you"
     $("#b-sent").textContent = OV.ramp.applied_today || "";
-    captchaAlert(); keyAlert(); askPopup(); paintTasks();
+    captchaAlert(); keyAlert(); blockersBar(); askPopup(); paintTasks();
     $("#dry-pill").hidden = !OV.settings.dry_run;
     $("#side-foot").innerHTML = `Day ${OV.ramp.day} of warm-up<br>${OV.ramp.applied_today}/${OV.ramp.target} applied today<br>` +
       `<span style="color:${OV.bot_on ? "#4ade80" : "#fbbf24"}">● ${OV.bot_on ? "today's batch running" : "not running"}</span>` +
@@ -122,15 +126,23 @@ function paintConsole() {
 }
 async function refresh() { await loadOverview(); render(true); }
 
-const TASK_LABEL = n => ({grow_directory: "Finding more companies worldwide", ext: "Applying in your browser", search: "Searching for jobs worldwide", discover: "Searching for jobs", career_pages: "Scanning followed career pages",
+const TASK_LABEL = n => ({recover_links: "Finding the real pages of jobs that had a hidden Google link", grow_directory: "Finding more companies worldwide", ext: "Applying in your browser", search: "Searching for jobs worldwide", discover: "Searching for jobs", career_pages: "Scanning followed career pages",
   portals: "Searching Internshala, Wellfound, Unstop, Cutshort", score: "Scoring jobs against your resume", apply: "Applying to queued jobs",
   inbox: "Checking your inbox", check_accounts: "Checking portal logins", "update-profile": "Reading your new resume",
   "connect-all": "Waiting for you to sign in (Chrome window)"}[n] || (n.startsWith("apply-") ? "Applying to a job" :
   n.startsWith("connect-") ? `Waiting for you to sign in to ${n.slice(8)}` : n.startsWith("check-") ? `Checking ${n.slice(6)} login` : n));
 const OUTCOME = {applied: ["Sent", "ok"], needs_you: ["Needs you", "bad"], skipped: ["Not going ahead", ""], approved: ["Retry later", "bad"]};
+const ROLE_INFO = {Prepper: "reads the job, checks the fit, writes the cover note", Filler: "fills standard fields instantly",
+  Writer: "answers the real questions (AI)", Reviewer: "checks nothing required is empty before Submit",
+  Tracker: "confirms it went through"};
+function roleChips(roles) {
+  roles = roles || {};
+  return `<div class="roles">${Object.keys(ROLE_INFO).map(n => `<div class="role ${roles[n] ? "on" : ""}" title="${esc(ROLE_INFO[n])}">
+    <b>${n}</b><span>${esc(roles[n] || ROLE_INFO[n])}</span></div>`).join("")}</div>`;
+}
 function paintLive() {
   const x = OV.extension, el = $("#live");
-  if (!x || x.mode !== "extension") { el.hidden = true; return; }
+  if (!x || x.mode !== "extension" || route === "admin" || (route === "jobs" && filters.jobs.view === "next")) { el.hidden = true; return; }
   el.hidden = false;
   const c = x.current, t = x.today, q = x.questions;
   const recent = (x.recent || []).slice(0, 4).map(r => `<span class="pill ${(OUTCOME[r.status] || [])[1] || ""}" title="${esc(r.note)}">
@@ -171,6 +183,7 @@ function paintLive() {
       <button class="btn sm link" data-open="${c.app_id}">details</button></div>
       <div class="bar"><i style="width:${c.pct}%"></i></div>
       <div class="stage"><b>${c.pct}%</b> · ${esc(c.stage || "")}</div>
+      ${roleChips(c.roles)}
       <ul class="log">${c.log.map(l => `<li><b>${esc(l.t)}</b>${esc(l.text)}</li>`).join("")}</ul>${meta}`;
   } else {
     const nx = (x.next || [])[0];
@@ -201,7 +214,7 @@ function paintTasks() {
 
 /* ------------------------------------------------------------------ router */
 const TITLES = {keys: "API keys", sites: "Job sites", jobs: "Jobs", tracker: "Sent tracker", overview: "Overview", accounts: "Accounts", queue: "Queue", applications: "Applications", questions: "Questions",
-  careers: "Career pages", replies: "Replies", leads: "Hiring posts", settings: "Settings"};
+  careers: "Career pages", replies: "Replies", leads: "Hiring posts", settings: "Settings", admin: "Admin: the control room"};
 function go() {
   route = (location.hash.replace(/^#\/?/, "") || "jobs").split("?")[0];
   if (!TITLES[route]) route = "jobs";
@@ -227,22 +240,36 @@ function askPopup() {
     return;
   }
   askShown = a.id;
-  const title = {question: "The agent needs an answer", captcha_text: "Type the CAPTCHA code", captcha_widget: "A CAPTCHA needs you in the tab"}[a.kind];
+  const title = {question: "The agent needs an answer", captcha_text: "Type the CAPTCHA code", captcha_widget: "A CAPTCHA needs you in the tab",
+                 file: "This job wants a document"}[a.kind];
   el.hidden = false;
   $("#ask-inner").innerHTML = `<h2>${title}</h2>
     <div class="small muted">${esc(a.title)} · ${esc(a.company)}</div>
     ${a.note ? `<p class="small" style="margin:10px 0 0">${esc(a.note)}</p>` : ""}
     ${a.image ? `<img src="${a.image}" alt="CAPTCHA" style="margin-top:12px;max-width:100%;border:1px solid var(--line);border-radius:8px;background:#fff;image-rendering:pixelated;min-height:50px">` : ""}
     ${a.fields.map((f, i) => `<label class="small" style="display:block;margin-top:12px;font-weight:600">${esc(f.label)}</label>
-      ${f.options && f.options.length ? `<select class="input" data-askf="${i}" style="width:100%">${f.options.map(o => `<option>${esc(o)}</option>`).join("")}</select>`
+      ${a.kind === "file" ? `<input type="file" class="input" id="ask-file" style="width:100%">`
+        : f.kind === "checkbox" && f.options && f.options.length ? `<div data-askf="${i}" data-multi="1">${f.options.map(o => `<label class="small" style="display:block;margin:4px 0"><input type="checkbox" value="${esc(o)}"> ${esc(o)}</label>`).join("")}</div>`
+        : f.options && f.options.length ? `<select class="input" data-askf="${i}" style="width:100%">${f.options.map(o => `<option>${esc(o)}</option>`).join("")}</select>`
         : `<input class="input" data-askf="${i}" style="width:100%" autocomplete="off" spellcheck="false" ${a.kind === "captcha_text" ? 'placeholder="the characters in the picture"' : 'placeholder="your answer: saved and reused for similar questions"'}>`}`).join("")}
     <div class="small muted" id="ask-left" style="margin-top:10px">${a.secs_left != null ? `The agent waits ${a.secs_left}s, then moves on (your answer still finishes it later).` : "The agent moved on; your answer still finishes this one."}</div>
-    <div class="acts">${a.fields.length ? `<button class="btn good" id="ask-send">Send to the form</button>` : ""}
-      <button class="btn ghost" id="ask-open">Open the tab</button><button class="btn link" id="ask-later">Later</button></div>`;
+    <div class="acts">${a.fields.length ? `<button class="btn good" id="ask-send">${a.kind === "file" ? "Upload & continue" : "Send to the form"}</button>` : ""}
+      <button class="btn ghost" id="ask-open">Open the tab</button>
+      ${/captcha/.test(a.kind) ? `<button class="btn good" id="ask-verified">I've verified it, go ahead</button>` : ""}
+      <button class="btn ghost" id="ask-skip" style="color:var(--bad)">Skip this job</button>
+      <button class="btn link" id="ask-later">Later</button></div>`;
   const first = $("[data-askf]"); if (first) first.focus();
   const send = async () => {
-    const values = {}; $$("[data-askf]").forEach(x => values[x.dataset.askf] = x.value);
-    if (Object.values(values).some(v => !v.trim())) return toast("Type the answer first", true);
+    let values = {};
+    if (a.kind === "file") {
+      const f = $("#ask-file").files[0]; if (!f) return toast("Choose the file first", true);
+      if (f.size > 8e6) return toast("That file is over 8 MB: most job sites refuse it", true);
+      const b64 = await new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(",")[1]); r.onerror = rej; r.readAsDataURL(f); });
+      values = {b64, name: f.name, mime: f.type || "application/octet-stream"};
+    } else {
+      $$("[data-askf]").forEach(x => values[x.dataset.askf] = x.dataset.multi ? [...x.querySelectorAll("input:checked")].map(c => c.value).join("; ") : x.value);
+      if (Object.values(values).some(v => !v.trim())) return toast("Answer every box first", true);
+    }
     try { await api(`/api/asks/${a.id}/answer`, {values}); toast(a.kind === "question" ? "Sent: the agent fills it in now (and remembers it)" : "Sent: the agent types it and submits");
       askDismissed.add(a.id); askShown = null; el.hidden = true; refresh(); } catch (e) { toast(e.message, true); }
   };
@@ -250,9 +277,40 @@ function askPopup() {
   $$("[data-askf]").forEach(x => x.onkeydown = e => { if (e.key === "Enter") send(); });
   $("#ask-open").onclick = () => api(`/api/asks/${a.id}/open`, {}).then(() => toast("Bringing that tab to the front in Edge"));
   $("#ask-later").onclick = () => { askDismissed.add(a.id); askShown = null; el.hidden = true; };
+  const ver = $("#ask-verified");
+  if (ver) ver.onclick = async () => {             // you solved the CAPTCHA in the tab: the agent carries on at once
+    try { await api(`/api/asks/${a.id}/answer`, {values: {_verified: "1"}}); toast("Thanks: the agent carries on");
+      askDismissed.add(a.id); askShown = null; el.hidden = true; refresh(); } catch (e) { toast(e.message, true); }
+  };
+  $("#ask-skip").onclick = async () => {           // quit this job now: the agent goes straight to the next one
+    try { await api(`/api/asks/${a.id}/answer`, {values: {_reject: "1"}}); toast("Skipped: on to the next job");
+      askDismissed.add(a.id); askShown = null; el.hidden = true; refresh(); } catch (e) { toast(e.message, true); }
+  };
   try { const ctx = new AudioContext(), o = ctx.createOscillator(); o.frequency.value = 660; o.connect(ctx.destination); o.start(); o.stop(ctx.currentTime + 0.25); } catch (e) { /* no audio */ }
   if ("Notification" in window && Notification.permission === "granted")
     new Notification(title, {body: `${a.company}: answer in the AutoApply dashboard`});
+}
+let toldBlockers = new Set();
+function blockersBar() {          // "Agent needs you": anything that stops the agent, with what to do about it
+  const el = $("#blockers"), b = (OV && OV.blockers) || [];
+  if (!el) return;
+  el.innerHTML = b.map(x => `<div class="blk ${x.level}"><span class="ic">${x.level === "error" ? "⛔" : x.level === "warn" ? "⚠" : "ℹ"}</span>
+    <div><b>${x.level === "error" ? "Agent needs you: " : ""}${esc(x.title)}</b><div>${esc(x.fix)}</div></div>
+    ${x.link === "fix" ? `<button class="btn sm ${x.level === "error" ? "" : "ghost"}" data-fix="${esc(x.key)}">Fix</button>`
+      : x.link ? `<a class="btn sm ghost" href="${x.link}">Open</a>` : ""}</div>`).join("");
+  $$("[data-fix]").forEach(btn => btn.onclick = async () => {
+    btn.disabled = true; btn.textContent = "Fixing…";
+    try {
+      const r = await api("/api/agent/fix", {key: btn.dataset.fix});
+      const msg = [...r.did.map(d => "✓ " + d), ...r.you.map(y => "→ You: " + y)].join("\n");
+      toastLong(msg || "Nothing needed fixing", r.you.length > 0);
+      await loadOverview(); blockersBar(); render(true);
+    } catch (e) { toast(e.message, true); btn.disabled = false; btn.textContent = "Fix"; }
+  });
+  for (const x of b.filter(x => x.level === "error" && !toldBlockers.has(x.key))) {
+    toldBlockers.add(x.key);
+    if ("Notification" in window && Notification.permission === "granted") new Notification("AutoApply needs you: " + x.title, {body: x.fix});
+  }
 }
 let lastKeyAlert = null;
 function keyAlert() {
@@ -327,18 +385,304 @@ function captchaAlert() {
   }
 }
 
+const PAGE_CACHE = {};
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+function senderName(a){ if(!a) return ''; const m=a.match(/^"?([^"<]+?)"?\s*</); return (m?m[1]:a.split('@')[0]).trim().slice(0,28); }
 async function render(soft) {
   const view = $("#view");
   if (document.activeElement && view.contains(document.activeElement) && soft &&
       ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) return;   // don't wipe what you're typing
   if (!OV) { view.innerHTML = `<div class="empty"><b>Connecting to the engine...</b>Start it with start.bat</div>`; return; }
-  try { view.innerHTML = await PAGES[route](); } catch (e) { view.innerHTML = `<div class="callout warn">${esc(e.message)}</div>`; }
+  const want = route;
+  if (!soft) {                                    // a tab click shows at once: its last view, or an outline, then fresh data
+    view.innerHTML = PAGE_CACHE[want] || `<div class="card skeleton" style="height:140px;margin-bottom:16px"></div><div class="card skeleton" style="height:320px"></div>`;
+    view.scrollTop = 0;
+  }
+  try {
+    const html = await PAGES[want]();
+    if (route !== want) return;                   // you already clicked another tab
+    PAGE_CACHE[want] = html; view.innerHTML = html;
+  } catch (e) { view.innerHTML = `<div class="callout warn">${esc(e.message)}</div>`; }
   paintConsole();
   (AFTER[route] || (() => {}))();
 }
 
 /* ------------------------------------------------------------------ pages */
+/* ================================================================== ADMIN: the control room */
+let ADM = null;
+const fchip = (on, label, attrs) => `<button class="chipbtn ${on ? "on" : ""}" ${attrs}>${esc(label)}</button>`;
+const fmtSecs = s => s == null ? "–" : s < 90 ? `${Math.round(s)} s` : `${Math.round(s / 60)} min`;
+const WHERE_LABEL = {india: "In India", remote_india: "Remote, open to India", remote_anywhere: "Remote, anywhere", abroad: "On-site abroad"};
 
+let ADM_TAB = "live", ADM_TIMER = null, ADM_Q = "", ADM_APP = null;
+const ADM_TABS = [["live", "● Live"], ["needs", "✋ Needs you"], ["pipeline", "⇢ Pipeline"], ["apps", "▤ Applications"], ["sites", "⌂ Sites"], ["weak", "⚠ Weak spots"],
+                  ["brain", "✦ Brain"], ["filters", "⚲ Filters & search"], ["settings", "⚙ Settings & AI"]];
+const agoT = iso => { if (!iso) return "–"; const s = (Date.now() - new Date(iso).getTime()) / 1000; return s < 60 ? `${Math.round(s)} s ago` : s < 3600 ? `${Math.round(s / 60)} min ago` : s < 86400 ? `${Math.round(s / 3600)} h ago` : iso.slice(5, 16).replace("T", " "); };
+const byBadge = b => `<span class="badge ${b === "you" ? "good" : b.startsWith("Filler") || b === "memory" ? "info" : ""}">${esc(b)}</span>`;
+
+function admLive(L) {
+  const S = L.sessions[0];
+  const head = `<div class="row small" style="gap:14px;margin-bottom:12px">
+    <span>${L.batch_on ? "● batch running" : "○ batch off"}</span><span>Edge extension: ${L.extension_seen < 90 ? `connected (v${esc(L.version || "?")})` : `<b style="color:var(--bad)">not connected</b>`}</span>
+    ${L.why_waiting && !S ? `<span class="muted">waiting: ${esc(L.why_waiting)}</span>` : ""}<span class="spacer"></span>
+    <button class="btn sm ${L.batch_on ? "ghost" : "good"}" data-adm-batch="${L.batch_on ? 0 : 1}">${L.batch_on ? "Stop the batch" : "Start today's batch"}</button></div>`;
+  if (!S) return head + `<div class="card"><div class="empty"><b>No application in progress</b>${esc(L.why_waiting || "The agent starts the next one within seconds when the batch is on.")}</div></div>` + admNext(L);
+  const ROLES = ["Prepper", "Filler", "Writer", "Reviewer", "Tracker"];
+  return head + `<div class="card" style="margin-bottom:16px">
+    <div class="row" style="gap:12px;align-items:flex-start"><div style="flex:1"><div class="small muted">NOW APPLYING · ${esc(siteName(S.site))} · step ${S.step}</div>
+      <h2 style="margin:4px 0">${esc(S.title)} <span class="muted" style="font-weight:400">at ${esc(S.company)}</span></h2>
+      <div class="small muted" style="word-break:break-all">${esc(S.url || "")}</div></div>
+      <div class="grid g3" style="gap:8px;min-width:360px"><div class="stat"><div class="n">${fmtSecs(S.elapsed)}</div><div class="l">so far</div></div>
+        <div class="stat"><div class="n">${S.ai_secs}s</div><div class="l">AI thinking</div></div><div class="stat"><div class="n">${S.your_secs}s</div><div class="l">you in control</div></div></div></div>
+    <div class="row" style="gap:8px;margin:10px 0"><button class="btn sm" data-adm-skip="${S.app_id}">Skip this job</button>
+      <button class="btn sm ghost" data-didmyself="${S.app_id}" title="You applied to this one yourself: mark it sent, the agent stops and moves on">I applied</button>
+      <button class="btn sm ghost" data-watch-app="${S.app_id}">Watch in Edge</button>
+      <button class="btn sm ghost" data-adm-open="${S.app_id}">Full replay</button>${S.ask ? `<span class="badge warn">waiting for you: ${esc(S.ask.kind)}</span>` : ""}${S.final_clicked ? `<span class="badge good">submitted, checking it went through</span>` : ""}</div>
+    <div class="grid g5" style="display:grid;grid-template-columns:repeat(5,1fr);gap:8px;margin-bottom:12px">${ROLES.map(r => `<div class="stat" style="${S.actor && S.actor.startsWith(r) ? "outline:2px solid var(--brand)" : ""}"><div class="l"><b>${r}</b></div><div class="small">${esc((S.roles || {})[r] || "–")}</div></div>`).join("")}</div>
+    ${S.thought ? `<div class="callout" style="margin-bottom:12px"><b>Why (the AI's reasoning):</b> ${esc(S.thought)}</div>` : ""}
+    <div class="grid g2" style="display:grid;grid-template-columns:1.2fr 1fr;gap:16px">
+      <div><h3>Fields on this form</h3><table><thead><tr><th>Question</th><th>Answer</th><th>By</th></tr></thead><tbody>
+        ${S.fields.map(f => `<tr><td class="small">${esc(f.q.slice(0, 90))}</td><td class="small"><b>${esc(f.v)}</b></td><td>${byBadge(f.by)}</td></tr>`).join("") || `<tr><td colspan="3" class="muted">Nothing filled yet.</td></tr>`}</tbody></table></div>
+      <div><h3>Timeline</h3><div style="max-height:380px;overflow:auto">${S.log.slice().reverse().map(l => `<div class="small" style="padding:4px 0;border-bottom:1px dashed var(--line)"><span class="muted">${esc(l.t)}</span> ${esc(l.text)}</div>`).join("")}</div>
+        ${S.history.some(h => h.ok === false) ? `<h3 style="margin-top:12px">What didn't work</h3>` + S.history.filter(h => h.ok === false).map(h => `<div class="small" style="color:var(--bad)">step ${h.step}: ${esc(h.did || "")} ${esc(h.on || "")} — ${esc(h.error || "")}</div>`).join("") : ""}</div></div></div>` + admNext(L);
+}
+function admNext(L) {
+  return `<div class="grid g3 top-grid"><div class="card" style="grid-column:span 2"><h3>Up next <span class="sub">in this order, and why</span></h3>
+    ${L.next.map((n, i) => `<div class="row small" style="padding:6px 0;border-bottom:1px dashed var(--line)"><b style="width:22px">${i + 1}</b><span style="flex:1"><b>${esc(n.title)}</b> · ${esc(n.company)} <span class="muted">· ${esc(siteName(n.site))}</span>
+      <div class="muted">${(Array.isArray(n.why) ? n.why : [n.why]).map(esc).join(" · ")}</div></span><span class="badge">${n.quality}</span></div>`).join("") || `<div class="muted small">Nothing in line.</div>`}</div>
+    <div class="card"><h3>Just finished</h3>${(L.recent || []).slice().reverse().map(r => `<div class="small" style="padding:5px 0;border-bottom:1px dashed var(--line)"><b>${esc(r.company || "")}</b> <span class="muted">${esc(r.status || r.result || "")}</span><div class="muted">${esc((r.note || r.title || "").slice(0, 90))}</div></div>`).join("") || `<div class="muted small">–</div>`}</div></div>`;
+}
+function admNeeds(N) {
+  const groups = {}; N.rows.forEach(r => (groups[r.reason] = groups[r.reason] || []).push(r));
+  return `<div class="callout" style="margin-bottom:14px"><b>${N.rows.length} jobs wait for you.</b> Press <b>Retry</b>: the agent tries again, and if it gets stuck it brings the tab
+    to the front for you and <b>watches</b>. Finish it your way: it keeps your answers and the buttons you pressed, and does it that way on that site from then on.</div>
+    ${Object.entries(groups).sort((a, b) => b[1].length - a[1].length).map(([reason, rows]) => `<div class="card" style="margin-bottom:14px;padding:0">
+      <div class="row" style="padding:14px 18px"><h3 style="margin:0">${esc(reason)} <span class="sub">${rows.length}</span></h3><span class="spacer"></span></div>
+      <table><thead><tr><th>Job</th><th>Site</th><th>Why the agent couldn't</th><th>Tries</th><th></th></tr></thead><tbody>
+      ${rows.slice(0, 60).map(r => `<tr><td><b>${esc(r.title)}</b><div class="muted small">${esc(r.company)} · ${agoT(r.updated_at)}</div></td><td>${esc(siteName(r.channel))}</td>
+        <td class="small">${esc((r.note || "").slice(0, 160))}</td><td>${r.tries}</td>
+        <td style="white-space:nowrap"><button class="btn sm good" data-retry="${r.id}">Retry</button> ${r.link ? `<a class="btn sm ghost" href="${esc(r.link)}" target="_blank">Open</a>` : ""}
+        <button class="btn sm ghost" data-didmyself="${r.id}" title="You applied to this one yourself: mark it sent so the agent never tries it again">I applied</button>
+        <button class="btn sm ghost" data-adm-open="${r.id}">Replay</button> <button class="btn sm ghost" data-skipjob="${r.id}">Remove</button></td></tr>`).join("")}</tbody></table></div>`).join("")
+      || `<div class="card"><div class="empty"><b>Nothing waits for you.</b></div></div>`}`;
+}
+function admPipeline(P) {
+  const stage = (n, l, sub, c) => `<div class="card kpi stage" style="flex:1;border-top:4px solid ${c}"><div class="v">${n}</div><div class="l">${l}</div><div class="d">${sub || ""}</div></div>`;
+  const arrow = (a, b) => `<div class="stage-arrow"><span>→</span><small>${a ? Math.round(100 * b / a) + "%" : ""}</small></div>`;
+  const reasons = (rows, empty) => { const max = Math.max(1, ...rows.map(r => r[1]));
+    return rows.length ? rows.map(([r, n]) => `<div class="rbar"><div class="rbar-l"><span>${esc(r)}</span><b>${n}</b></div><div class="rbar-t"><i style="width:${Math.max(3, 100 * n / max)}%"></i></div></div>`).join("") : `<div class="muted small">${empty}</div>`; };
+  const m = P.found - P.rejected;
+  return `<div class="row" style="gap:6px;align-items:stretch;margin-bottom:16px">${stage(P.found, "Found today", "by the search agent", "#c7d2fe")}${arrow(P.found, m)}
+    ${stage(m, "Matched your roles", `${P.rejected} turned down`, "#a5b4fc")}${arrow(0, 0)}${stage(P.in_line, "In line now", P.waiting_approval ? `${P.waiting_approval} wait for your approval` : "ready to go", "var(--brand)")}
+    ${arrow(0, 0)}${stage(P.tried, "Tried today", "", "#34d399")}${arrow(P.tried, P.sent)}${stage(P.sent, "Sent today", "", "var(--good)")}</div>
+  <div class="grid g3 top-grid"><div class="card"><h3>Turned down when found</h3>${reasons(P.rejected_why, "None today.")}</div>
+    <div class="card"><h3>Taken out of the line</h3>${reasons(P.set_aside_why, "None today.")}</div>
+    <div class="card"><h3>What happened to the ones tried</h3>${reasons(P.outcomes, "Nothing tried yet today.")}<div class="small muted" style="margin-top:8px">${P.needs_you} in Needs you overall.</div></div></div>`;
+}
+function admApps(rows) {
+  return `<div class="card" style="padding:0"><div class="row" style="padding:14px 18px;gap:10px"><h3 style="margin:0">Every application the agent tried</h3><span class="spacer"></span>
+    <input class="input" id="adm-q" placeholder="search company, role or site" value="${esc(ADM_Q)}" style="width:280px"></div>
+    <table><thead><tr><th>When</th><th>Job</th><th>Site</th><th>Result</th><th>Time</th><th></th></tr></thead><tbody>
+    ${rows.map(r => `<tr><td class="small">${agoT(r.updated_at)}</td><td><b>${esc(r.title)}</b><div class="muted small">${esc(r.company)}</div></td><td>${esc(siteName(r.channel))}</td>
+      <td class="small"><span class="badge ${/applied|acknowledged|interview|offer|assessment/.test(r.status) ? "good" : r.status === "needs_you" ? "warn" : ""}">${esc(r.status)}</span> ${r.status === "skipped" || r.status === "needs_you" ? `<div class="muted">${esc(r.reason)}: ${esc((r.note || "").slice(0, 90))}</div>` : ""}</td>
+      <td>${fmtSecs(r.secs)}</td><td><button class="btn sm" data-adm-open="${r.id}">Replay</button></td></tr>`).join("")}</tbody></table></div>`;
+}
+function admReplay(D) {
+  const A = D.app || {};
+  return `<div class="card"><div class="row"><div><div class="small muted">REPLAY · application #${A.id}</div><h2 style="margin:4px 0">${esc(A.title || "")} <span class="muted" style="font-weight:400">at ${esc(A.company || "")}</span></h2>
+    <div class="small"><span class="badge">${esc(A.status || "")}</span> ${esc((A.note || "").slice(0, 200))}</div>
+    <div class="small muted">${A.url ? `<a href="${esc(A.apply_url || A.url)}" target="_blank">open the job ↗</a>` : ""} · match ${A.score ?? "–"} · ${esc(A.score_reason || "")}</div></div><span class="spacer"></span>
+    <button class="btn sm" data-adm-back="1">← All applications</button> <button class="btn sm good" data-retry="${A.id}">Retry</button></div>
+    <h3 style="margin-top:16px">Step by step <span class="sub">${D.steps.length} steps</span></h3>
+    ${D.steps.map(st => `<div class="card" style="margin:8px 0;padding:10px 14px;${st.human ? "border-left:4px solid var(--good)" : ""}">
+      <div class="row small"><b>${esc(st.t || "")} · step ${st.step ?? "–"}</b>&nbsp;<span class="muted">${esc((st.url || "").slice(0, 90))}</span><span class="spacer"></span>
+        ${st.actor ? byBadge(st.actor) : ""}${st.ai_s ? ` <span class="muted">AI ${st.ai_s}s</span>` : ""}${st.human ? ` <span class="badge good">you were in control</span>` : ""}</div>
+      ${st.why ? `<div class="small" style="margin-top:4px"><b>Why:</b> ${esc(st.why)}</div>` : ""}
+      ${(st.empty_required || []).length ? `<div class="small muted">Still empty: ${st.empty_required.map(esc).join(" · ")}</div>` : ""}
+      ${(st.errors || []).length ? `<div class="small" style="color:var(--bad)">Site said: ${st.errors.map(esc).join(" · ")}</div>` : ""}
+      <div class="small">Did: ${((st.reply || {}).actions || []).map(a => `${esc(a.type)}${a.value ? ` "${esc(String(a.value).slice(0, 40))}"` : ""}`).join(", ") || esc(JSON.stringify(st.reply || {}).slice(0, 160))}</div>
+      ${(st.results || []).filter(r => r.ok === false || r.kept).map(r => `<div class="small" style="color:${r.ok === false ? "var(--bad)" : "var(--muted)"}">↳ ${esc(r.id || "")}: ${esc(r.error || r.kept || "")}</div>`).join("")}
+    </div>`).join("") || `<div class="muted small">No step record for this one (older than the step recorder).</div>`}
+    <h3>Events</h3>${D.events.map(e => `<div class="small" style="padding:3px 0"><span class="muted">${esc(e.ts.slice(5, 19).replace("T", " "))}</span> <b>${esc(e.kind)}</b> ${esc((e.detail || "").slice(0, 200))}</div>`).join("")}</div>`;
+}
+function admBrain(B, ADMv) {
+  const R = B.rules || {};
+  return `<div class="grid g3 top-grid" style="margin-bottom:16px"><div class="card" style="grid-column:span 2"><h3>Teach the agent <span class="sub">plain English: added to its instructions from its next step, and they override everything else</span></h3>
+    <div class="fl"><b>Everywhere</b><div><textarea class="input" id="rule-_global" rows="4" placeholder="e.g. Notice period is always 0 days. For 'expected salary' write 6 LPA.">${esc(R._global || "")}</textarea></div></div>
+    ${Object.keys(R).filter(k => k !== "_global").map(k => `<div class="fl"><b>${esc(siteName(k))}</b><div><textarea class="input" data-rule="${esc(k)}" rows="2">${esc(R[k])}</textarea></div></div>`).join("")}
+    <div class="fl"><b>Add a rule for a site</b><div class="row" style="gap:8px"><input class="input" id="rule-site" placeholder="site, e.g. naukri / workday / greenhouse" style="width:220px"><input class="input" id="rule-text" placeholder="the rule"></div></div>
+    <button class="btn good" id="rules-save" style="margin-top:10px">Save rules</button></div>
+    <div class="card"><h3>How it decides</h3><div class="small">
+      <p><b>1. Prepper</b> reads the job, checks the fit, writes a cover note.</p><p><b>2. Filler</b> fills what it knows instantly: your answers file, and everything you or it answered before (the memory below).</p>
+      <p><b>3. Writer (AI)</b> answers only what's left, following the site's playbook + your rules.</p><p><b>4. Reviewer</b> checks nothing required is empty before Submit.</p>
+      <p><b>5. Tracker</b> confirms it went through, records a lesson for that site, and saves every answer for next time.</p></div></div></div>
+  <div class="card" style="margin-bottom:16px;padding:0"><h3 style="padding:16px 18px 0">Lessons per site <span class="sub">what the agent learned from every application there: its usual path to Submit, how long, what blocked it</span></h3>
+    <table><thead><tr><th>Site</th><th>Tries</th><th>Worked</th><th>Typical</th><th>Its path to Submit</th><th>Last thing that blocked it</th><th></th></tr></thead><tbody>
+    ${B.lessons.map(l => `<tr><td><b>${esc(l.site)}</b></td><td>${l.n}</td><td>${l.ok}</td><td>${fmtSecs(l.secs)} · ${l.steps} steps</td><td class="small">${esc(l.path || "–")}</td><td class="small muted">${esc((l.last_fail || "–").slice(0, 120))}</td>
+      <td><button class="btn sm ghost" data-forget-site="${esc(l.site)}">Forget</button></td></tr>`).join("")}</tbody></table></div>
+  ${ADMv.memory}
+  <div class="card"><h3>Site playbooks <span class="sub">the built-in instructions per site (your rules above are added to these)</span></h3>
+    ${B.playbooks.map(p => `<details style="padding:6px 0;border-bottom:1px dashed var(--line)"><summary><b>${esc(p.name)}</b></summary><div class="small" style="white-space:pre-wrap;margin-top:6px">${esc(p.hint)}</div></details>`).join("")}</div>`;
+}
+function admAI(X) {
+  if (!X || X.error) return `<div class="card"><h3>AI</h3><div class="muted small">${esc((X && X.error) || "")}</div></div>`;
+  return `<div class="card"><h3>AI keys and models <span class="sub">which keys the agent can use right now</span></h3>
+    ${X.providers.map(p => `<div style="margin-bottom:10px"><b>${esc(p.name)}</b> <span class="muted small">${p.working} working</span>
+      ${p.keys.map(k => `<div class="row small" style="padding:3px 0"><span>key ${k.n} …${esc(k.last4 || "")}</span><span class="spacer"></span><span class="badge ${k.status === "ok" || k.status === "working" ? "good" : "warn"}">${esc(k.status || "")}</span></div>`).join("")}</div>`).join("") || `<div class="muted small">No keys found.</div>`}
+    <a class="btn sm" href="#/keys">Manage keys</a></div>`;
+}
+
+PAGES.admin = async () => {
+  clearTimeout(ADM_TIMER);
+  const tabs = `<div class="adm-tabs">${ADM_TABS.map(([k, l]) => `<button class="adm-tab ${ADM_TAB === k ? "on" : ""}" data-adm-tab="${k}">${l}</button>`).join("")}</div>`;
+  let body = "";
+  if (ADM_TAB === "live") body = admLive(await api("/api/admin/live"));
+  else if (ADM_TAB === "pipeline") body = admPipeline(await api("/api/admin/pipeline"));
+  else if (ADM_TAB === "needs") body = admNeeds(await api("/api/admin/needs"));
+  else if (ADM_TAB === "apps") body = ADM_APP ? admReplay(await api(`/api/admin/app/${ADM_APP}`)) : admApps(await api(`/api/admin/apps?q=${encodeURIComponent(ADM_Q)}`));
+  else {
+    ADM = await api("/api/admin");
+    const F = ADM.filters, W = ADM.weak, S = ADM.search, C = ADM.filter_counts;
+    const parts = {filters: `  <div class="grid g3 top-grid" style="margin-bottom:16px">
+   <div class="card" style="grid-column:span 2"><h3>Job filters <span class="sub">like LinkedIn's: nothing selected = everything. Saving re-checks the line at once.</span></h3>
+    <div class="fl"><b>Role families</b><div>${ADM.families.map(f => fchip(F.families.includes(f), f, `data-fam="${esc(f)}"`)).join("")}<span class="muted small"> (none = all your roles)</span></div></div>
+    <div class="fl"><b>Experience level</b><div>${ADM.levels.map(l => fchip(F.levels.includes(l), l, `data-lvl="${l}"`)).join("")}</div></div>
+    <div class="fl"><b>Years asked, at most</b><div><select class="input" id="f-years" style="width:140px">${["any", 0, 1, 2, 3, 5].map(y => `<option ${String(F.max_years ?? "any") === String(y) ? "selected" : ""}>${y}</option>`).join("")}</select></div></div>
+    <div class="fl"><b>Where</b><div>${ADM.where.map(w => fchip(F.where.includes(w), WHERE_LABEL[w], `data-where="${w}"`)).join("")}</div></div>
+    <div class="fl"><b>Work mode</b><div>${["onsite", "hybrid", "remote"].map(m => fchip(F.work_mode.includes(m), m, `data-mode="${m}"`)).join("")}</div></div>
+    <div class="fl"><b>Posted within</b><div><select class="input" id="f-days" style="width:140px">${[[0, "any time"], [1, "24 hours"], [3, "3 days"], [7, "a week"], [14, "2 weeks"], [30, "a month"]].map(([v, l]) => `<option value="${v}" ${+F.posted_days === v ? "selected" : ""}>${l}</option>`).join("")}</select></div></div>
+    <div class="fl"><b>Cities</b><div><input class="input" id="f-cities" placeholder="e.g. Pune, Bengaluru (empty = any)" value="${esc(F.cities.join(", "))}"></div></div>
+    <div class="fl"><b>Must include a word</b><div><input class="input" id="f-inc" placeholder="e.g. AI, SaaS (empty = no rule)" value="${esc(F.include_words.join(", "))}"></div></div>
+    <div class="fl"><b>Never a title with</b><div><input class="input" id="f-exc" placeholder="e.g. sales executive, manager" value="${esc(F.exclude_words.join(", "))}"></div></div>
+    <div class="fl"><b>Never these companies</b><div><input class="input" id="f-co" placeholder="company names" value="${esc(F.exclude_companies.join(", "))}"></div></div>
+    <div class="fl"><b>Minimum pay</b><div><input class="input" id="f-pay" type="number" style="width:140px" value="${F.min_pay_inr || 0}"> <span class="muted small">₹ a month, only when a job states pay (0 = off)</span></div></div>
+    <div class="fl"><b>New jobs</b><div>${fchip(F.auto_approve, "go straight into the line", `data-auto="1"`)}${fchip(!F.auto_approve, "wait for my approval here", `data-auto="0"`)}</div></div>
+    <div class="row" style="margin-top:12px;gap:10px"><button class="btn good" id="f-save">Save filters</button>
+      <span class="small muted">${C.passing} jobs fit now · not fitting: ${C.why_not.map(([w, n]) => `${esc(w)} ${n}`).join(" · ") || "–"}</span></div>
+   </div>
+   <div class="card"><h3>Search agent <span class="sub">finds jobs; waits while the agent applies</span></h3>
+    <div class="small" style="margin-bottom:8px">${S.running ? "● searching now" : S.busy_applying ? "◌ waiting: the agent is applying" : "○ idle"} ·
+      last search ${S.last_search ? new Date(S.last_search * 1000).toLocaleTimeString() : "never"} · ${S.found_today} found today</div>
+    <div class="row" style="gap:8px;margin-bottom:10px"><button class="btn" id="s-now">Search now</button>
+      ${S.waiting_approval ? `<button class="btn good" id="s-approve">Approve all ${S.waiting_approval}</button>` : ""}</div>
+    ${S.recent.length ? `<div class="small muted">Waiting for your approval:</div>` + S.recent.map(r => `<div class="row small" style="padding:5px 0;border-bottom:1px dashed var(--line)">
+      <span><b>${esc(r.title)}</b> · ${esc(r.company)} <span class="muted">${esc(r.location || "")} · ${esc(siteName(r.channel))}</span></span><span class="spacer"></span>
+      <button class="btn sm" data-appr="${r.id}">Approve</button></div>`).join("")
+      : `<div class="small muted">${F.auto_approve ? "New matches go straight into the line (change it in Filters > New jobs)." : "Nothing waiting."}</div>`}
+   </div></div>
+
+`, sites: `  <div class="card" style="margin-bottom:16px;padding:0"><h3 style="padding:16px 18px 0">Sites <span class="sub">drag ⠿ to set which go first · daily limits keep your accounts safe · 7-day results</span></h3>
+   <table id="sites-t"><thead><tr><th></th><th>Site</th><th>Daily limit</th><th>Used today</th><th>Sent today</th><th>In line</th><th>Success (7d)</th><th>Typical time</th><th>Where it struggles</th><th>State</th></tr></thead><tbody>
+   ${ADM.sites.map(s => `<tr draggable="true" data-site="${esc(s.site)}"><td class="drag" title="drag to reorder">⠿</td><td><b>${esc(s.name)}</b><div class="muted small">${s.kind}</div></td>
+     <td><input class="input" type="number" min="0" max="200" value="${s.cap}" data-cap="${esc(s.site)}" style="width:70px"></td>
+     <td>${s.used_today}${s.used_today >= s.cap ? ` <span class="badge warn">full</span>` : ""}</td><td>${s.sent_today}</td><td>${s.in_line}</td>
+     <td>${s.success == null ? "–" : `<b style="color:${s.success >= 60 ? "var(--good)" : s.success >= 35 ? "var(--warn)" : "var(--bad)"}">${s.success}%</b> <span class="muted small">${s.sent_7d}/${s.tried_7d}</span>`}</td>
+     <td>${fmtSecs(s.avg_secs)}</td><td class="small">${s.reasons.map(([r, n]) => `${esc(r)} <b>${n}</b>`).join("<br>") || "–"}</td>
+     <td>${s.paused ? `<span class="badge warn" title="${esc(s.paused)}">paused</span> <button class="btn sm" data-site-act="resume" data-s="${esc(s.site)}">Resume</button>`
+          : s.state === "off" ? `<span class="badge">off</span> <button class="btn sm" data-site-act="on" data-s="${esc(s.site)}">Turn on</button>`
+          : `<button class="btn sm ghost" data-site-act="pause" data-s="${esc(s.site)}">Pause today</button> <button class="btn sm ghost" data-site-act="off" data-s="${esc(s.site)}">Turn off</button>`}</td></tr>`).join("")}
+   </tbody></table></div>
+
+`, weak: `  <div class="grid g3 top-grid" style="margin-bottom:16px">
+   <div class="card" style="grid-column:span 2;padding:0"><h3 style="padding:16px 18px 0">Weak spots <span class="sub">every application the agent couldn't finish (7 days), with the reason: fix the top one first</span></h3>
+    <div style="padding:0 18px 10px">${W.by_reason.map(([r, n]) => `<span class="badge" style="margin:3px 4px 0 0">${esc(r)} <b>${n}</b></span>`).join("")}</div>
+    <table><thead><tr><th>When</th><th>Job</th><th>Site</th><th>Reason</th><th>Time</th><th></th></tr></thead><tbody>
+    ${W.failures.slice(0, 40).map(f => `<tr><td class="small">${esc((f.updated_at || "").slice(5, 16).replace("T", " "))}</td><td><b>${esc(f.title)}</b><div class="muted small">${esc(f.company)}</div></td>
+      <td>${esc(siteName(f.channel))}</td><td class="small"><b>${esc(f.reason)}</b><div class="muted">${esc((f.note || "").slice(0, 110))}</div></td><td>${fmtSecs(f.secs)}</td>
+      <td style="white-space:nowrap"><button class="btn sm" data-retry="${f.id}">Retry</button> ${f.link ? `<a class="btn sm ghost" href="${esc(f.link)}" target="_blank">Open</a>` : ""}
+        <button class="btn sm ghost" data-didmyself="${f.id}" title="You applied yourself: mark it sent, never tried again">I applied</button></td></tr>`).join("") || `<tr><td colspan="6" class="muted">Nothing failed this week.</td></tr>`}
+    </tbody></table></div>
+   <div class="card"><h3>Slowest applications <span class="sub">over 1½ min (7 days)</span></h3>
+    ${W.slow.map(x => `<div class="row small" style="padding:5px 0;border-bottom:1px dashed var(--line)"><span>${esc(x.title || "")}<div class="muted">${esc(x.company || "")} · ${esc(siteName(x.channel || ""))}</div></span><span class="spacer"></span><b>${fmtSecs(x.secs)}</b></div>`).join("") || `<div class="muted small">None: every application took under 1½ min.</div>`}
+    <h3 style="margin-top:18px">Agent settings</h3>
+    <div class="fl"><b>Time limit per application</b><div><input class="input" id="a-cap" type="number" style="width:90px" value="${ADM.settings.time_cap}"> s</div></div>
+    <div class="fl"><b>Pause between portal applications</b><div><input class="input" id="a-gap" style="width:90px" value="${ADM.settings.portal_gap.join("-")}"> s</div></div>
+    <div class="fl"><b>Roles per company a month</b><div><input class="input" id="a-pcl" type="number" style="width:90px" value="${ADM.settings.per_company_limit}"></div></div>
+    <button class="btn" id="a-save">Save settings</button></div></div>
+
+`, memory: `  <div class="card" style="margin-bottom:16px"><h3>What the agent has learned <span class="sub">${ADM.memory.answers} answers confirmed by you · ${ADM.memory.drafts} drafted by the agent · ${ADM.memory.lessons} site lessons. Edit a wrong one and every future form gets it right.</span></h3>
+   <table><thead><tr><th>Question</th><th>Answer it gives</th><th></th></tr></thead><tbody>
+   ${ADM.memory.recent.map(m => `<tr><td class="small" style="max-width:420px">${esc(m.question.slice(0, 180))}</td>
+     <td><input class="input" data-mem="${m.id}" value="${esc(m.value || "")}" style="width:100%"></td>
+     <td style="white-space:nowrap">${m.confirmed ? `<span class="badge good">yours</span>` : `<span class="badge">agent</span>`} <button class="btn sm" data-memsave="${m.id}">Save</button> <button class="btn sm ghost" data-memdel="${m.id}">Forget</button></td></tr>`).join("")}
+   </tbody></table><div class="small muted" style="margin-top:8px">All of them: the <a href="#/questions">Questions</a> page.</div></div>`};
+    if (ADM_TAB === "filters") body = parts.filters;
+    else if (ADM_TAB === "sites") body = parts.sites;
+    else if (ADM_TAB === "weak") body = parts.weak;
+    else if (ADM_TAB === "brain") body = admBrain(await api("/api/admin/brain"), parts);
+    else if (ADM_TAB === "settings") body = parts.weak.slice(parts.weak.indexOf('<h3 style="margin-top:18px">Agent settings</h3>') >= 0 ? 0 : 0, 0) +
+      `<div class="grid g2" style="display:grid;grid-template-columns:1fr 1fr;gap:16px"><div class="card"><h3>Agent settings</h3>
+        <div class="fl"><b>Time limit per application</b><div><input class="input" id="a-cap" type="number" style="width:90px" value="${ADM.settings.time_cap}"> s</div></div>
+        <div class="fl"><b>Pause between portal applications</b><div><input class="input" id="a-gap" style="width:90px" value="${ADM.settings.portal_gap.join("-")}"> s</div></div>
+        <div class="fl"><b>Roles per company a month</b><div><input class="input" id="a-pcl" type="number" style="width:90px" value="${ADM.settings.per_company_limit}"></div></div>
+        <button class="btn" id="a-save">Save settings</button></div>${admAI(await api("/api/admin/ai").catch(() => null))}</div>`;
+  }
+  return tabs + body;
+};
+
+AFTER.admin = () => {
+  $$("[data-adm-tab]").forEach(b => b.onclick = () => { ADM_TAB = b.dataset.admTab; ADM_APP = null; render(); });
+  $$("[data-adm-open]").forEach(b => b.onclick = () => { ADM_TAB = "apps"; ADM_APP = b.dataset.admOpen; render(); });
+  $$("[data-adm-back]").forEach(b => b.onclick = () => { ADM_APP = null; render(); });
+  const q = $("#adm-q"); if (q) q.onchange = () => { ADM_Q = q.value; render(); };
+  const A = async (body, msg) => { try { const r = await api("/api/admin", body); if (msg) toast(typeof msg === "function" ? msg(r) : msg); render(true); } catch (e) { toast(e.message, true); } };
+  $$("[data-adm-skip]").forEach(b => b.onclick = () => A({action: "skip_current", app_id: b.dataset.admSkip}, "Skipped: on to the next job"));
+  $$("[data-adm-batch]").forEach(b => b.onclick = async () => { await api("/api/admin", {action: "batch", on: b.dataset.admBatch === "1"}); refresh(); });
+  $$("[data-watch-app]").forEach(b => b.onclick = () => api(`/api/ext/watch/${b.dataset.watchApp}`, {}).then(() => toast("Bringing its tab to the front")));
+  $$("[data-forget-site]").forEach(b => b.onclick = () => A({action: "forget_lessons", site: b.dataset.forgetSite}, "Forgotten"));
+  const rs = $("#rules-save"); if (rs) rs.onclick = () => {
+    const rules = {_global: $("#rule-_global").value}; $$("[data-rule]").forEach(t => rules[t.dataset.rule] = t.value);
+    const site = $("#rule-site").value.trim().toLowerCase(), txt = $("#rule-text").value.trim();
+    if (site && txt) rules[site] = ((rules[site] || "") + "\n" + txt).trim();
+    A({action: "rules", rules}, "Taught: the agent follows this from its next step");
+  };
+  // filters
+  $$("[data-fam],[data-lvl],[data-where],[data-mode]").forEach(b => b.onclick = () => b.classList.toggle("on"));
+  $$("[data-auto]").forEach(b => b.onclick = () => { $$("[data-auto]").forEach(x => x.classList.remove("on")); b.classList.add("on"); });
+  const vals = sel => $$(sel + ".on").map(b => Object.values(b.dataset)[0]);
+  const list = id => ($(id) ? $(id).value : "").split(",").map(x => x.trim()).filter(Boolean);
+  const fs = $("#f-save"); if (fs) fs.onclick = async () => {
+    const filters = {families: vals("[data-fam]"), levels: vals("[data-lvl]"), where: vals("[data-where]"), work_mode: vals("[data-mode]"),
+      max_years: $("#f-years").value, posted_days: +$("#f-days").value, cities: list("#f-cities"), include_words: list("#f-inc"),
+      exclude_words: list("#f-exc"), exclude_companies: list("#f-co"), min_pay_inr: +$("#f-pay").value || 0,
+      auto_approve: ($("[data-auto].on") || {dataset: {auto: "1"}}).dataset.auto === "1"};
+    try { const r = await api("/api/admin", {action: "filters", filters});
+      toast(`Saved: ${r.counts.passing} jobs fit · ${r.set_aside} set aside · ${r.back_in_line} back in line`); render(true); } catch (e) { toast(e.message, true); }
+  };
+  const sn = $("#s-now"); if (sn) sn.onclick = () => A({action: "search_now"}, "Searching now");
+  const ap = $("#s-approve"); if (ap) ap.onclick = () => A({action: "approve_all"}, r => `${r.approved} approved: they go out next`);
+  $$("[data-appr]").forEach(b => b.onclick = () => A({action: "approve", id: b.dataset.appr}, "Approved"));
+  $$("[data-cap]").forEach(i => i.onchange = () => A({action: "cap", site: i.dataset.cap, value: i.value}, `${i.dataset.cap}: ${i.value} a day`));
+  $$("[data-site-act]").forEach(b => b.onclick = () => A({action: b.dataset.siteAct, site: b.dataset.s}, `${b.dataset.s}: ${b.dataset.siteAct}`));
+  $$("[data-retry]").forEach(b => b.onclick = () => A({action: "retry", id: b.dataset.retry}, "Retrying next: if it gets stuck, it hands you the tab and watches"));
+  $$("[data-skipjob]").forEach(b => b.onclick = () => A({action: "skip", id: b.dataset.skipjob}, "Removed"));
+  $$("[data-didmyself]").forEach(b => b.onclick = () => A({action: "mark_applied", id: b.dataset.didmyself}, "Marked as applied by you: it's in your Sent tracker and the agent won't try it again"));
+  $$("[data-memsave]").forEach(b => b.onclick = () => A({action: "memory", id: b.dataset.memsave, value: $(`[data-mem="${b.dataset.memsave}"]`).value}, "Saved: used from now on"));
+  $$("[data-memdel]").forEach(b => b.onclick = () => A({action: "memory", id: b.dataset.memdel, delete: true}, "Forgotten"));
+  const as = $("#a-save"); if (as) as.onclick = () => A({action: "settings", time_cap: $("#a-cap").value, portal_gap: $("#a-gap").value, per_company_limit: $("#a-pcl").value}, "Settings saved");
+  let dragged = null;                                  // sites: drag and drop sets which go first
+  $$("#sites-t tbody tr").forEach(tr => {
+    tr.ondragstart = () => { dragged = tr; tr.style.opacity = .4; };
+    tr.ondragend = () => { tr.style.opacity = 1; };
+    tr.ondragover = e => { e.preventDefault(); const r = tr.getBoundingClientRect(); tr.parentNode.insertBefore(dragged, e.clientY < r.top + r.height / 2 ? tr : tr.nextSibling); };
+    tr.ondrop = e => { e.preventDefault(); A({action: "priority", order: $$("#sites-t tbody tr").map(x => x.dataset.site)}, "Order saved: top sites go first"); };
+  });
+  clearTimeout(ADM_TIMER);
+  if (ADM_TAB === "live") ADM_TIMER = setTimeout(() => { if (route === "admin" && ADM_TAB === "live") render(true); }, 2000);   // live: every 2 s
+};
+
+
+function learningCard(l) {
+  if (!l) return "";
+  const faster = l.avg_secs_recent && l.avg_secs_before ? Math.round(100 * (l.avg_secs_before - l.avg_secs_recent) / l.avg_secs_before) : null;
+  return `<div class="card" style="margin-bottom:16px"><h3>The agent is learning <span class="sub">every application makes the next one faster and better</span></h3>
+    <div class="grid g4">
+      <div class="stat"><div class="n">${l.answers_remembered}</div><div class="l">answers remembered: the same question gets the same answer instantly</div></div>
+      <div class="stat"><div class="n">${l.sites_learned}</div><div class="l">job sites learned: the next agent there knows the way to Submit</div></div>
+      <div class="stat"><div class="n">${l.avg_secs_recent ?? "–"}<span class="muted" style="font-size:15px"> s</span></div><div class="l">average per application (last 10)</div></div>
+      <div class="stat"><div class="n">${faster === null ? "–" : (faster >= 0 ? faster + "%" : "+" + (-faster) + "%")}</div><div class="l">${faster === null ? "speed-up shows after 20 applications" : faster >= 0 ? "faster than the 10 before" : "slower than the 10 before"}</div></div>
+    </div></div>`;
+}
 function resultsCard(q) {
   if (!q) return "";
   const pct = Math.min(100, Math.round(100 * q.positive_week / Math.max(1, q.goal_week)));
@@ -396,6 +740,7 @@ PAGES.overview = async () => {
       <div class="l">Waiting on you</div><div class="d">${OV.questions_pending} new question${OV.questions_pending === 1 ? "" : "s"}</div></a></div>
   </div>
   ${resultsCard(OV.results)}
+  ${learningCard(OV.learning)}
   <div class="grid g3 top-grid" style="margin-bottom:16px">
     <div class="card" style="grid-column:span 2">
       <h3>Apply to any job link <span class="sub">company career page, Greenhouse, Lever, LinkedIn, Naukri...</span></h3>
@@ -563,10 +908,69 @@ AFTER.queue = () => {
 };
 
 let trackerDay = "";
-PAGES.tracker = async () => {
-  const t = await api(`/api/tracker${trackerDay ? `?day=${trackerDay}` : ""}`);
-  const today = new Date().toISOString().slice(0, 10);
+const localDay = () => { const d = new Date(); return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10); };
+/* ---- insights: small hand-drawn SVG charts (no library) */
+function barsChart(days) {
+  const W = 640, H = 190, pad = 28, n = days.length, bw = Math.max(8, (W - pad * 2) / n - 8);
+  const max = Math.max(1, ...days.map(d => Math.max(d.agent + d.you, d.target || 0)));
+  const y = v => H - 24 - (H - 50) * v / max;
+  const xs = i => pad + i * ((W - pad * 2) / n) + 4;
+  const bars = days.map((d, i) => {
+    const a = d.agent, u = d.you, x = xs(i);
+    return `<g><title>${d.d}: ${a + u} sent (${u} by you) · target ${d.target ?? "–"}</title>
+      <rect x="${x}" y="${y(a)}" width="${bw}" height="${H - 24 - y(a)}" rx="3" fill="var(--brand)"/>
+      <rect x="${x}" y="${y(a + u)}" width="${bw}" height="${y(a) - y(a + u)}" rx="3" fill="#a5b4fc"/>
+      ${a + u ? `<text x="${x + bw / 2}" y="${y(a + u) - 4}" font-size="10" text-anchor="middle" fill="var(--ink)">${a + u}</text>` : ""}
+      ${d.target ? `<line x1="${x - 2}" x2="${x + bw + 2}" y1="${y(d.target)}" y2="${y(d.target)}" stroke="var(--warn)" stroke-width="2" stroke-dasharray="3 2"/>` : ""}
+      <text x="${x + bw / 2}" y="${H - 8}" font-size="10" text-anchor="middle" fill="var(--muted)">${d.d.slice(8)}/${d.d.slice(5, 7)}</text></g>`;
+  }).join("");
+  return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto">${bars}</svg>
+    <div class="small muted"><span style="color:var(--brand)">■</span> by the agent &nbsp; <span style="color:#a5b4fc">■</span> by you &nbsp;
+    <span style="color:var(--warn)">- -</span> that day's target</div>`;
+}
+function funnelChart(f) {
+  const max = Math.max(1, f[0][1]);
+  return f.map(([l, v], i) => `<div class="row small" style="margin:6px 0;gap:10px"><span style="width:130px">${esc(l)}</span>
+    <div style="flex:1;background:var(--soft);border-radius:6px;height:18px;overflow:hidden"><div style="width:${Math.max(1.5, 100 * v / max)}%;height:100%;background:${["#c7d2fe", "#a5b4fc", "var(--brand)", "#34d399", "var(--good)", "#065f46"][i]}"></div></div>
+    <b style="width:52px;text-align:right">${v}</b><span class="muted" style="width:48px;text-align:right">${i ? (f[i - 1][1] ? Math.round(100 * v / f[i - 1][1]) + "%" : "–") : ""}</span></div>`).join("");
+}
+function hoursChart(hs) {
+  const max = Math.max(1, ...hs.map(h => h.sent));
+  return `<div style="display:flex;align-items:flex-end;gap:2px;height:80px">${hs.map(h => `<div title="${h.h}:00 · ${h.sent} sent · ${h.replied} replied"
+    style="flex:1;background:${h.sent ? "var(--brand)" : "var(--soft)"};opacity:${h.sent ? 0.35 + 0.65 * (h.sent ? h.replied / h.sent : 0) : 1};height:${Math.max(3, 80 * h.sent / max)}px;border-radius:3px 3px 0 0"></div>`).join("")}</div>
+    <div class="row small muted" style="justify-content:space-between"><span>0:00</span><span>6:00</span><span>12:00</span><span>18:00</span><span>23:00</span></div>
+    <div class="small muted">Bar height = applications sent at that hour; darker = more of them got a reply.</div>`;
+}
+function insightsCards(I) {
+  if (!I) return "";
+  const best = I.portals.filter(p => p.sent >= 5)[0];
+  const A = I.agent, W = I.week;
   return `<div class="grid g4" style="margin-bottom:16px">
+    <div class="card kpi"><div class="v">${W.interviews}<span class="muted" style="font-size:16px"> / ${W.goal}</span></div><div class="l">Tests + interviews this week</div><div class="d">${W.sent} sent this week</div></div>
+    <div class="card kpi"><div class="v">${best ? esc(siteName(best.site)) : "–"}</div><div class="l">Best converting site</div><div class="d">${best ? `${best.interview_rate}% interviews · ${best.reply_rate}% reply (${best.sent} sent)` : "shows after 5 sent on one site"}</div></div>
+    <div class="card kpi"><div class="v">${A.success_rate ?? "–"}${A.success_rate != null ? "%" : ""}</div><div class="l">Agent success (7 days)</div><div class="d">${A.sent} sent of ${A.attempted} tried${A.avg_secs ? ` · ${A.avg_secs} s each` : ""}</div></div>
+    <div class="card kpi"><div class="v">${W.streak}</div><div class="l">Days in a row at target</div><div class="d">today's target ${OV.ramp.target}</div></div></div>
+  <div class="grid g3 top-grid" style="margin-bottom:16px">
+    <div class="card" style="grid-column:span 2"><h3>Applications per day <span class="sub">last ${I.days.length} days</span></h3>${barsChart(I.days)}</div>
+    <div class="card"><h3>The funnel <span class="sub">from found to offer</span></h3>${funnelChart(I.funnel)}
+      <div class="small muted" style="margin-top:8px">The % is the step from the line above. Replies take 1–3 weeks, so recent days fill in later.</div></div></div>
+  <div class="grid g3 top-grid" style="margin-bottom:16px">
+    <div class="card" style="grid-column:span 2;padding:0"><h3 style="padding:16px 18px 0">Which site converts best <span class="sub">ranked by interview rate</span></h3>
+      <table><thead><tr><th>Site</th><th>Sent</th><th>Any reply</th><th>Received</th><th>Rejected</th><th>Test / interview</th><th>Offer</th><th>Reply rate</th><th>Interview rate</th><th>Days to reply</th></tr></thead><tbody>
+      ${I.portals.map(p => `<tr><td>${esc(siteName(p.site))}</td><td>${p.sent}</td><td>${p.replied}</td><td>${p.ack}</td><td>${p.rej}</td><td><b>${p.pos}</b></td><td>${p.offer}</td>
+        <td><div style="background:var(--soft);border-radius:4px;width:70px;height:8px;display:inline-block;vertical-align:middle"><div style="width:${p.reply_rate}%;height:100%;background:var(--info);border-radius:4px"></div></div> ${p.reply_rate}%</td>
+        <td><b style="color:${p.interview_rate ? "var(--good)" : "inherit"}">${p.interview_rate}%</b>${p.sent < 20 ? ` <span class="muted small">early</span>` : ""}</td><td>${p.days_to_reply ?? "–"}</td></tr>`).join("")}</tbody></table></div>
+    <div class="card"><h3>By role family</h3>${I.families.map(f => `<div class="row small" style="padding:6px 0;border-bottom:1px dashed var(--line)">
+        <span>${esc(f.family)}</span><span class="spacer"></span><span class="muted">${f.sent} sent · ${f.replied} replies ·</span>&nbsp;<b>${f.pos} interview${f.pos === 1 ? "" : "s"}</b></div>`).join("") || `<div class="muted small">Shows after the first applications.</div>`}
+      <h3 style="margin-top:18px">Best time to apply</h3>${hoursChart(I.hours)}</div></div>
+  <div class="card" style="margin-bottom:16px"><h3>Why applications didn't go out <span class="sub">last 7 days: the top reasons, so the next fix is obvious</span></h3>
+    <div class="grid g4">${A.reasons.map(([r, n]) => `<div class="stat"><div class="n">${n}</div><div class="l">${esc(r)}</div></div>`).join("") || `<div class="muted small">Nothing went wrong this week.</div>`}</div></div>`;
+}
+
+PAGES.tracker = async () => {
+  const [t, I] = await Promise.all([api(`/api/tracker${trackerDay ? `?day=${trackerDay}` : ""}`), api("/api/insights").catch(() => null)]);
+  const today = localDay();
+  return `${trackerDay ? "" : insightsCards(I)}<div class="grid g4" style="margin-bottom:16px">
     <div class="card kpi"><div class="v">${t.today}</div><div class="l">Sent today</div><div class="d">${t.attempts_today} attempts today · target ${OV.ramp.target}</div></div>
     <div class="card kpi"><div class="v">${t.week}</div><div class="l">Sent this week</div></div>
     <div class="card kpi"><div class="v">${t.all}</div><div class="l">Sent in total</div></div>
@@ -582,7 +986,10 @@ PAGES.tracker = async () => {
         <td class="small">${esc(placeName(r.apply_url || r.url, r.company) || siteName(r.channel))}</td>
         <td class="small" style="max-width:280px">${r.proof ? `“${esc(r.proof)}”` : r.by === "you" ? `<span class="muted">${r.via && r.via.includes("@") ? `confirmed by email (${esc(r.inbox)})` : "marked by you"}</span>` : `<span class="muted">confirmation seen</span>`}
           ${r.screenshot_url ? `<div><a href="${r.screenshot_url}" target="_blank" onclick="event.stopPropagation()">screenshot ↗</a></div>` : ""}</td>
-        <td>${r.reply ? chip(STATUS, r.reply.category === "recruiter_outreach" ? "approved" : r.reply.category) : chip(STATUS, r.status)}</td></tr>`).join("")}
+        <td>${r.reply ? (r.reply.gmail_url
+              ? `<a href="${esc(r.reply.gmail_url)}" target="_blank" onclick="event.stopPropagation()" title="From ${esc(r.reply.from_addr || "")} · in ${esc(r.reply.account || "")} — click to open the email">${chip(STATUS, r.reply.category === "recruiter_outreach" ? "approved" : r.reply.category)} <span class="small">✉ view</span></a><div class="muted small">${esc((r.reply.account || "").split("@")[0])} · ${esc(senderName(r.reply.from_addr))}</div>`
+              : chip(STATUS, r.reply.category === "recruiter_outreach" ? "approved" : r.reply.category))
+            : chip(STATUS, r.status)}</td></tr>`).join("")}
       </tbody></table>` : `<div class="empty"><b>Nothing sent ${trackerDay ? "that day" : "yet"}</b>Turn on Auto-apply, or click Apply on a job.</div>`}</div>
     <div class="card"><h3>Per day</h3>${t.days.map(d => `<div class="row small" style="padding:7px 0;border-bottom:1px dashed var(--line);cursor:pointer" data-day="${esc(d.d)}">
       <span>${esc(d.d === today ? "Today" : d.d)}</span><span class="spacer"></span><b>${d.n}</b><span class="muted">${d.by_you ? `(${d.by_you} by you)` : ""}</span></div>`).join("") ||
@@ -695,11 +1102,62 @@ AFTER.careers = () => {
   $("#c-add").onclick = add; $("#c-url").onkeydown = e => e.key === "Enter" && add();
 };
 
+/* ---- Up next: the job being applied right now, and the next ones in the exact order the agent takes them */
+let UN_PREV = {cur: null, keys: []}, UN_TIMER = null, UN_SIZE = 0;
+const STAGES = ["Opening the job", "Filling the form", "Checking it went through"];
+function upNextView(d) {
+  const C = d.current, med = d.median_secs || 60;
+  const stIdx = C ? Math.max(0, STAGES.indexOf(C.stage)) : 0;
+  const pct = C ? Math.min(96, Math.round(100 * (stIdx / STAGES.length + Math.min(1, C.elapsed / Math.max(30, med)) / STAGES.length))) : 0;
+  const isNew = C && UN_PREV.cur !== C.app_id;
+  const now = C ? `<div class="un-now ${isNew ? "un-promote" : ""}" data-key="${C.app_id}">
+      <div class="un-now-head"><span class="un-pulse"></span><span class="un-label">NOW APPLYING</span><span class="spacer"></span>
+        <span class="small muted">${fmtSecs(C.elapsed)} · step ${C.step}</span></div>
+      <div class="un-title">${esc(C.title)}</div>
+      <div class="un-sub">${esc(C.company)} · ${esc(siteName(C.site))}${C.location ? " · " + esc(C.location) : ""}</div>
+      <div class="un-stages">${STAGES.map((s, i) => `<div class="un-stage ${i < stIdx ? "done" : i === stIdx ? "on" : ""}"><i></i><span>${s}</span></div>`).join("")}</div>
+      <div class="un-bar"><i style="width:${pct}%"></i></div>
+      <div class="un-last">${esc(C.last || "")}</div>
+      ${C.fields.length ? `<div class="un-fields">${C.fields.map(f => `<span class="un-field ${f.you ? "you" : ""}"><b>${esc(f.q)}</b> ${esc(f.v)}</span>`).join("")}</div>` : ""}
+      <div class="row" style="gap:8px;margin-top:12px"><button class="btn sm ghost" data-watch-app="${C.app_id}">Watch in Edge</button>
+        <button class="btn sm ghost" data-un-didmyself="${C.app_id}">I applied myself</button>
+        <button class="btn sm ghost" data-un-skipnow="${C.app_id}">Skip this one</button></div></div>`
+    : `<div class="un-now idle"><div class="un-now-head"><span class="un-label">${d.batch_on ? "STARTING THE NEXT ONE" : "AGENT IS OFF"}</span></div>
+      <div class="un-title" style="font-size:18px">${d.batch_on ? esc(d.why_waiting && !/^pausing/.test(d.why_waiting) ? d.why_waiting : "The next job below starts in a moment") : "Press <b>Apply to today's jobs</b> to start: it takes the jobs below, top first"}</div></div>`;
+  const unCard = (j, i, later) => `<div class="un-card ${!later && !UN_PREV.keys.includes(j.app_id) ? "un-enter" : ""} ${i === 0 && !later ? "un-first" : ""} ${later ? "un-later" : ""}" data-key="${j.app_id}" draggable="${!later}" style="animation-delay:${Math.min(i, 6) * 40}ms">
+      <div class="un-grip" title="${later ? "" : "Drag to change the order"}">${later ? "🕐" : "⠿"}</div><div class="un-n">${later ? "–" : i + 1}</div>
+      <div class="logo" style="background:${SITE_COLORS[j.site] || "#6366f1"}">${esc((j.company || "?")[0].toUpperCase())}</div>
+      <div class="grow"><div class="t"><a href="${safeUrl(j.url)}" target="_blank" rel="noopener" draggable="false" style="color:inherit">${esc(j.title)}</a>
+          ${i === 0 && !later ? `<span class="chip info" style="margin-left:6px">next</span>` : ""}${j.yours ? `<span class="chip good" style="margin-left:6px">your order</span>` : ""}${j.when ? `<span class="chip" style="margin-left:6px">${esc(j.when)}</span>` : ""}</div>
+        <div class="meta">${esc(j.company)} · ${esc(j.location || "Location not listed")}${j.remote ? " · Remote" : ""} · ${esc(siteName(j.site))}</div>
+        <div class="why">${(j.why || []).slice(0, 3).map(esc).join(" · ")}</div></div>
+      <div class="un-act">${i && !later ? `<button class="btn sm ghost" data-un-next="${j.app_id}" title="Put it at the top">Do this next</button>` : ""}
+        <button class="btn sm un-remove" data-un-remove="${j.app_id}" title="Not for you: it won't be applied to">✕ Remove</button></div></div>`;
+  const list = d.next.map((j, i) => unCard(j, i)).join("");
+  const laterHtml = (d.later || []).length ? `<div class="un-head" style="margin-top:22px"><h3>🕐 Waiting for tomorrow <span class="sub">${d.later_total} ready, but their site hit today's safety limit · they go out tomorrow</span></h3></div>
+      <div class="un-list">${d.later.map((j, i) => unCard(j, i, true)).join("")}</div>` : "";
+  return `<div class="un-wrap">${now}
+    <div class="un-head"><h3>Up next <span class="sub">the next ${d.next.length} of ${d.total} ready, in the order the agent takes them · drag to reorder · remove any before it gets there</span></h3>
+      <span class="spacer"></span><label class="small muted">keep ready <select class="input" id="un-size" style="width:90px;padding:4px 8px">${[25, 50, 100, 200].map(n =>
+        `<option ${n === (UN_SIZE || d.size) ? "selected" : ""}>${n}</option>`).join("")}</select></label>
+      ${d.held.length ? `<span class="small muted">held back: ${d.held.map(([k, n]) => `${esc(k)} ${n}`).join(" · ")}</span>` : ""}</div>
+    <div class="un-list" id="un-list">${list || `<div class="card"><div class="empty"><b>${laterHtml ? "Nothing can go right now" : "Nothing in line yet"}</b>${laterHtml ? "Everything ready is on a site at today's limit (below). They go out tomorrow; meanwhile the search agent finds more worldwide." : "The search agent is finding more jobs worldwide."}</div></div>`}</div>
+    ${laterHtml}
+    <div class="un-trash" id="un-trash">✕ Drop here to remove it: it won't be applied to</div></div>`;
+}
+
 PAGES.jobs = async () => {
+  if (filters.jobs.view === "next") {
+    const d = await api(`/api/upnext${UN_SIZE ? `?n=${UN_SIZE}` : ""}`);
+    const views = [["next", "Up next"], ["matched", "Matches for you"], ["inline", "In line to send"], ["new", "Being scored"], ["applied", "Applied"], ["rejected", "Not a fit"], ["all", "All jobs"]];
+    const html = `<div class="filters">${views.map(([v, l]) => `<button class="fchip ${filters.jobs.view === v ? "on" : ""}" data-view="${v}">${l}${v === "next" ? ` <b>${d.total}</b>` : ""}</button>`).join("")}</div>${upNextView(d)}`;
+    UN_PREV = {cur: d.current ? d.current.app_id : null, keys: d.next.map(j => j.app_id)};
+    return html;
+  }
   const f = filters.jobs, qs = new URLSearchParams(Object.entries(f).filter(([, v]) => v)).toString();
   const auto = jobsFirstLoad ? "&auto=1" : ""; jobsFirstLoad = false;
   const d = await api(`/api/jobs?${qs}${auto}`), rows = d.jobs, c = d.counts;
-  const views = [["matched", "Matches for you"], ["inline", "In line to send"], ["new", "Being scored"], ["applied", "Applied"], ["rejected", "Not a fit"], ["all", "All jobs"]];
+  const views = [["next", "Up next"], ["matched", "Matches for you"], ["inline", "In line to send"], ["new", "Being scored"], ["applied", "Applied"], ["rejected", "Not a fit"], ["all", "All jobs"]];
   const searching = d.searching.length ? `<span class="searching">New jobs appear here as they're found</span>` : "";
   const banner = f.view === "matched" && rows.length ? `<div class="callout" style="margin-bottom:14px;display:flex;gap:12px;align-items:center">
       <div class="grow">${OV.bot_on ? "<b>Auto-apply is ON.</b> These go out automatically, best match first, within today's limit." :
@@ -754,8 +1212,40 @@ function roleBar(d) {
     ${key ? "" : `<div class="callout warn" style="margin-top:10px">Company career pages worldwide need the free <b>SERPER_API_KEY</b>. Until then: LinkedIn, Naukri, Indeed, Google Jobs.</div>`}</div>`;
 }
 AFTER.jobs = () => {
-  $$("[data-rolefilter]").forEach(c => c.onclick = () => { filters.jobs.q = filters.jobs.q === c.dataset.rolefilter ? "" : c.dataset.rolefilter; render(false); });
   $$("[data-view]").forEach(b => b.onclick = () => { filters.jobs.view = b.dataset.view; render(false); });
+  clearTimeout(UN_TIMER);
+  if (filters.jobs.view === "next") {
+    const go = async (body, el, msg) => {
+      if (el) { el.classList.add("un-leave"); await sleep(280); }            // the card slides away, the rest move up
+      try { await api("/api/admin", body); if (msg) toast(msg); } catch (e) { toast(e.message, true); }
+      render(true);
+    };
+    $$("[data-un-remove]").forEach(b => b.onclick = () => go({action: "skip", id: b.dataset.unRemove}, b.closest(".un-card"), "Removed: it won't be applied to"));
+    $$("[data-un-next]").forEach(b => b.onclick = () => go({action: "next", id: b.dataset.unNext}, null, "Moved to the top: it goes next"));
+    $$("[data-un-skipnow]").forEach(b => b.onclick = () => go({action: "skip_current", app_id: b.dataset.unSkipnow}, b.closest(".un-now"), "Skipped: on to the next one"));
+    $$("[data-un-didmyself]").forEach(b => b.onclick = () => go({action: "mark_applied", id: b.dataset.unDidmyself}, b.closest(".un-now"), "Marked as applied by you: it's in your Sent tracker, on to the next one"));
+    $$("[data-watch-app]").forEach(b => b.onclick = () => api(`/api/ext/watch/${b.dataset.watchApp}`, {}).then(() => toast("Bringing its tab to the front")));
+    // drag and drop: reorder (the agent takes them in exactly this order), drop on "Now applying" = next, drop on the bin = remove
+    let drag = null;
+    const list = $("#un-list"), trash = $("#un-trash"), now = $(".un-now");
+    $$(".un-card").forEach(c => {
+      c.ondragstart = e => { drag = c; c.classList.add("dragging"); document.body.classList.add("un-dragging"); clearTimeout(UN_TIMER);
+                             e.dataTransfer.effectAllowed = "move"; };
+      c.ondragend = () => { c.classList.remove("dragging"); document.body.classList.remove("un-dragging"); drag = null; };
+      c.ondragover = e => { e.preventDefault(); if (!drag || drag === c) return; const r = c.getBoundingClientRect();
+                            list.insertBefore(drag, e.clientY < r.top + r.height / 2 ? c : c.nextSibling);
+                            $$(".un-card .un-n").forEach((n, i) => n.textContent = i + 1); };
+    });
+    const sz = $("#un-size"); if (sz) sz.onchange = () => { UN_SIZE = +sz.value; render(true); };
+    if (list) list.ondrop = e => { e.preventDefault(); go({action: "order", ids: $$(".un-card").map(x => +x.dataset.key)}, null, "Order saved: the agent takes them top to bottom"); };
+    if (trash) { trash.ondragover = e => { e.preventDefault(); trash.classList.add("hot"); }; trash.ondragleave = () => trash.classList.remove("hot");
+                 trash.ondrop = e => { e.preventDefault(); trash.classList.remove("hot"); if (drag) go({action: "skip", id: drag.dataset.key}, drag, "Removed: it won't be applied to"); }; }
+    if (now) { now.ondragover = e => { e.preventDefault(); now.classList.add("hot"); }; now.ondragleave = () => now.classList.remove("hot");
+               now.ondrop = e => { e.preventDefault(); now.classList.remove("hot"); if (drag) go({action: "next", id: drag.dataset.key}, drag, "It goes next"); }; }
+    UN_TIMER = setTimeout(() => { if (route === "jobs" && filters.jobs.view === "next" && !document.body.classList.contains("un-dragging")) render(true); }, 2000);
+    return;
+  }
+  $$("[data-rolefilter]").forEach(c => c.onclick = () => { filters.jobs.q = filters.jobs.q === c.dataset.rolefilter ? "" : c.dataset.rolefilter; render(false); });
   let t; $("#j-q").oninput = e => { clearTimeout(t); t = setTimeout(() => { filters.jobs.q = e.target.value; render(false).then(() => $("#j-q").focus()); }, 350); };
   $("#j-src").onchange = e => { filters.jobs.source = e.target.value; render(false); };
   $("#j-rem").onchange = e => { filters.jobs.remote = e.target.checked ? "1" : ""; render(false); };
