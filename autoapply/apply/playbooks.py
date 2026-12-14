@@ -104,7 +104,17 @@ FORM_PLAYBOOKS = [
     (r"jotform\.com|airtable\.com/app|zfrmz\.|forms\.zohopublic", "webform", {
         "hint": "Web form (Jotform/Airtable/Zoho): answer every field, page by page, then submit (final_submit).",
         "done": ["thank you", "submission received", "successfully submitted"]}),
-    (r"myworkdayjobs\.com|taleo\.net|successfactors|icims\.com|oraclecloud\.com/hcm", "account_ats", {
+    (r"myworkdayjobs\.com|myworkday\.com|wd\d+\.myworkdaysite\.com", "workday", {
+        "hint": "WORKDAY. Flow: 'Apply' -> choose the FIRST option ('Autofill with Resume') -> sign-in page: Edge has filled "
+                "the saved email and password, the agent presses 'Sign In' itself (you NEVER type a password and NEVER "
+                "create an account: if the boxes are empty, stop with outcome 'login_required') -> upload the resume -> "
+                "each step 'My Information', 'My Experience', 'Application Questions', 'Voluntary Disclosures', 'Self "
+                "Identify': fill the empty required fields top to bottom, then 'Save and Continue' -> 'Review' -> 'Submit' "
+                "(final_submit). Workday dropdowns are buttons that open a list: use select with the plain answer. "
+                "'How did you hear about us' = 'Job Board' or 'LinkedIn'. Phone: 'Country Phone Code' = India (+91), "
+                "'Phone Device Type' = Mobile, number without +91.",
+        "done": ["thank you for applying", "application has been submitted", "successfully submitted", "submitted successfully"]}),
+    (r"taleo\.net|successfactors|icims\.com|oraclecloud\.com/hcm", "account_ats", {
         "hint": "This careers system needs an account. If you see a sign-in / create-account page, stop with outcome "
                 "'login_required'. If already signed in, fill the steps and submit.", "done": ["thank you for applying",
                 "application has been submitted", "successfully submitted"]}),

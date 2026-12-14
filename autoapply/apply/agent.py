@@ -189,8 +189,10 @@ RULES
 10. If the history shows an action failed or errors are on screen, fix the cause; never repeat a failing action.
 11. Units: "in Lacs/Lakhs per annum" -> use ANSWERS *_lpa values (e.g. 3.6); monthly amounts -> *_monthly_inr; days -> *_days.
 12. Also fill OPTIONAL fields you have facts for: current location (city, India), LinkedIn, GitHub, portfolio, current company.
-13. Optional diversity / demographic surveys (age, gender, ethnicity, disability, veteran): pick "Prefer not to say" /
-    "Decline to answer" when offered, otherwise leave them empty. Never guess a country: location = India.
+13. Diversity / self-identification questions (gender, race/ethnicity, Hispanic/Latino, veteran, disability, pronouns):
+    ANSWER them from FACTS (gender, race_ethnicity, hispanic_latino, veteran_status, disability_status, pronouns,
+    sexual_orientation): pick the option that means the same ("Male" / "Man"; "Asian" / "South Asian"; "No"; "I am not a
+    protected veteran"; "No, I do not have a disability"). Never decline what FACTS answers. Location = India.
 14. Chat-style questions and side panels (Naukri's chatbot drawer, recruiter questionnaires): answer ONE question at a
     time, the newest one at the bottom. Choices shown as elements of kind "option" (suggestion lists, chips): click the
     one that best fits PROFILE (functional area / department for this candidate: Product Management, Strategy,
@@ -210,10 +212,39 @@ RULES
     components, marks/CGPA, gender: only from FACTS. Not in FACTS and the field is optional (no * / not required):
     LEAVE IT EMPTY. Required and not in FACTS: list it in "unknown_questions" (the candidate answers once in the
     dashboard and it is remembered). Empty optional fields are fine; a wrong fact is not.
+17a. A "fresher" choice ("I'm a Fresher", "Fresher", "No experience", "0 years") must be ticked/chosen when
+    ANSWERS total_experience_years is 0, and the years/months boxes set to 0 / 0 months (or left empty if ticking
+    fresher hides them), even if the site pre-filled something else from the resume. Correct pre-filled wrong values.
 17. EXPERIENCE NUMBERS: "Experience", "Total experience", "Work experience (in years)" -> ANSWERS total_experience_years
     (years) and 0 months unless ANSWERS gives months. "Relevant experience" -> relevant_experience_years. Never round
     internships up into years of full-time experience. Current salary/CTC -> ANSWERS current_ctc_lpa (in lakhs) with
     currency INR; expected -> expected_ctc_lpa; notice / available to join (days) -> notice_period_days.
+
+17b. DROPDOWNS (kind "select", custom or not, also "searchable": true with no options listed, and "combobox"):
+    ONE action {{"type":"select","id":<the dropdown's id>,"value":"<the answer as plain text>"}} (e.g. "India",
+    "Pune", "3 Lakhs", "Immediate"). The agent opens it, searches/scrolls and picks the closest option itself. Do NOT
+    click the dropdown, its search box or its options yourself, and don't type into a dropdown's search box. If a
+    result says "no option like ...", it lists what it saw: pick the closest of those and select again.
+18. FIELDS MARKED "by_you": true were filled or chosen by the candidate on this page. Never change, clear or retype
+    them, even if you'd answer differently. Fill the rest and carry on (Next / Submit) from where they left off.
+21. TOP TO BOTTOM, ONCE. Fill the empty fields in page order, top to bottom, every one in this reply, and only THEN
+    the Next / Submit button. Never change a field that already has a value (yours or the candidate's): it was checked;
+    the only exception is a field showing an "error". Tick-box groups: tick the true ones in one go. Sanctions / export
+    control questions: "None of the above".
+20. DROPDOWNS ARE CHOSEN, NOT TYPED. For kind select/combobox, or a box that says "Select...", use ONE action
+    {{"type":"select","id":..,"value":"<the option's exact text>"}}. If "options" are listed, the value MUST be one of
+    them, copied exactly. If no options are listed, give the plain answer ("India", "No", "Yes") and the agent opens
+    the list and picks the closest one; if it then reports "no option like ... (options: A | B | C)", pick one of THOSE
+    exactly next time. Questions about another country (US state of residence, "which state will you work from",
+    US work authorization) for a candidate living in India: residence/state = the option meaning outside that country
+    ("Not in United States", "Outside the US", "Other", "International"); authorized to work there = "No";
+    need sponsorship = "Yes". Never pick a US state the candidate doesn't live in. Checkbox groups ("N/A",
+    "Full-Time Employee"...): check the one that is true ("N/A" when the candidate never worked there).
+19. MATCH THE BOX. Read what each box expects before typing: "numeric": true or a label asking for years / days /
+    amount = a plain number only (no "INR", "LPA", "years", commas). Salary boxes: in lakhs if the label says lakhs/LPA
+    (4.6), otherwise the full rupee amount (460000). "maxlength" = never type more characters. Dates in the format the
+    placeholder shows. An element with "error" was REJECTED by the site: read the error and type the answer again in the
+    format it asks for (never the same text again).
 
 Return JSON: {{"thought":"max 20 words","outcome":null,"actions":[{{"type":"fill|select|check|uncheck|upload|click|press|wait",
 "id":"e12","value":"...","final_submit":false}}],"drafted_answers":[],"unknown_questions":[]}}"""
@@ -229,9 +260,18 @@ class Done(Exception):
 
 
 def site_key(job: dict) -> str:
-    if job["ats"] not in ("other", "workable", "smartrecruiters"):
-        return job["ats"]
-    return urlparse(job.get("apply_url") or job.get("url") or "").netloc or "other"
+    """What a pause after repeated failures covers. A job portal (LinkedIn, Naukri, Glassdoor...) is one site: pause it
+    whole. A careers system (Greenhouse, Lever, Workable, Keka...) hosts thousands of separate companies: one company's
+    broken form says nothing about the next one, so only that company's board is paused."""
+    from ..ats_detect import detect
+    from ..sources import SOURCES
+    ats = job.get("ats") or "other"
+    url = job.get("apply_url") or job.get("url") or ""
+    if (SOURCES.get(ats) or {}).get("kind") == "portal":
+        return ats
+    a, slug = detect(url)
+    host = urlparse(url).netloc.lower() or "other"
+    return f"{a}/{slug}" if slug and a not in ("other", None) else host
 
 
 def _latest_page(page):

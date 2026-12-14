@@ -61,7 +61,7 @@ def test_filters():
     # your level: no senior / manager roles unless clearly entry level
     assert not filters.title_ok("Sales & Growth Manager (Founder's Office)") and not filters.title_ok("GTM Lead")
     assert filters.level_ok("Associate Product Manager") and filters.title_ok("Product Manager Intern")
-    assert not filters.title_ok("Software Engineer - AEM Fullstack (GTM)")      # not a GTM engineer
+    assert filters.family_of("Software Engineer - AEM Fullstack (GTM)") == "SDE"   # not GTM, but an SDE role (9 Dec)
     assert not filters.title_place_ok("Product Management Intern (2027) - Belgrade")
 
 
@@ -102,7 +102,7 @@ def test_scoring_queue(monkeypatch):
     out = scoring.run()
     assert out["queued"] == 2 and out["rejected"] == 1
     st = {r["company"]: r["status"] for r in db.rows("SELECT j.company, a.status FROM applications a JOIN jobs j ON j.id=a.job_id")}
-    assert st["B"] == "needs_you"                       # Workday (account required) stays manual
+    assert st["B"] == "approved"            # Workday: the agent applies with your saved Edge sign-in (10 Dec)
     assert st["A"] in ("awaiting_approval", "approved")
 
 
@@ -110,7 +110,7 @@ def _fake_fill(system, user, smart=False):
     """Stands in for OpenAI: answers by label, like the real prompt asks."""
     fields = json.loads(user.split("FORM FIELDS:\n", 1)[1])
     vals = {"first name": "Kishorekumar", "last name": "Vishwanathan", "email": "you@example.com",
-            "phone": "+91 9876543210", "linkedin": "https://www.linkedin.com/in/your-profile",
+            "phone": "+91 9876543210", "linkedin": "https://www.linkedin.com/in/kk3707",
             "sponsorship": "Yes", "country": "India", "why do you want": "I build autonomous GTM systems.",
             "privacy": True}
     out, unknown = [], []

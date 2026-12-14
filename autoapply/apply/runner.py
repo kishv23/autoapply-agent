@@ -35,6 +35,18 @@ def _cap(site: str) -> int:
     return caps.get(site, caps.get("other", 20))
 
 
+def at_cap(job: dict, extra: int = 0) -> bool:
+    """A daily safety cap protects a single login from looking spammy / getting banned. That's only true of job PORTALS
+    (one account: LinkedIn, Naukri, Indeed...). A careers system (Greenhouse, Lever, Ashby, Workable, SmartRecruiters...)
+    is thousands of DIFFERENT companies with no shared account, so it is never capped as a whole — the 2-roles-per-company
+    limit stops spam there."""
+    from ..sources import SOURCES
+    ch = job.get("channel") or ""
+    if (SOURCES.get(ch) or {}).get("kind") != "portal":
+        return False
+    return db.attempts_today(ch) + extra >= _cap(ch)
+
+
 def round_robin(jobs: list[dict], key) -> list[dict]:
     """Interleave jobs by site (best first within each site)."""
     buckets = OrderedDict()
@@ -61,6 +73,17 @@ def _select(due, max_apps, dry_run, only_ids, stats):
             break
         if job.get("status_now") in DONE_STATES:
             continue
+        tries = db.rows("SELECT COUNT(*) n FROM events WHERE application_id=? AND kind='attempt'", (job["app_id"],))[0]["n"]
+        if tries >= 3 and not (job.get("app_note") or "").startswith(("retry from Admin", "you clicked Apply")):
+            db.set_status(job["app_id"], "needs_you", f"tried {tries} times without success: left for you (Retry in Admin)", force=True)
+            continue
+        from ..settings import find_only
+        fo = find_only(job)
+        if fo:                                     # e.g. We Work Remotely: found there, never applied there
+            twin = db.find_duplicate(job["company"], job["title"], "", exclude=job["id"])
+            db.set_status(job["app_id"], "skipped", f"only on {fo} (applying there needs a paid account)"
+                          + (f": the same job from another site (#{twin}) goes instead" if twin else ""), force=True)
+            continue
         site = agent.site_key(job)
         why = db.site_paused(site)
         if why:
@@ -69,8 +92,7 @@ def _select(due, max_apps, dry_run, only_ids, stats):
             if only_ids:
                 db.set_status(job["app_id"], "approved", f"{site} is paused today ({why[:80]}): it goes out tomorrow", force=True)
             continue
-        used = db.attempts_today(job["channel"]) + per_site.get(job["channel"], 0)
-        if not dry_run and used >= _cap(job["channel"]):
+        if not dry_run and at_cap(job, per_site.get(job["channel"], 0)):
             if only_ids:
                 db.set_status(job["app_id"], "approved", f"{job['channel']} daily safety cap reached: it goes out tomorrow", force=True)
             continue
