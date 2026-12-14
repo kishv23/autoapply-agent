@@ -24,7 +24,7 @@ def test_llm_switches_to_second_key(monkeypatch):
     slot = {"base_url": "https://api.groq.com/openai/v1", "key_env": "GROQ_API_KEY", "model": "m1"}
     monkeypatch.setattr(llm, "_candidates", lambda smart: [slot])
     used = []
-    def fake(slot, system, user, retries, image_b64, key):
+    def fake(slot, system, user, retries, image_b64, key, *_):
         used.append(key)
         if key == K1:
             raise llm.QuotaError("Error code: 429 - Rate limit reached on tokens per day (TPD). Please try again in 8m56s")
@@ -99,3 +99,19 @@ def test_keys_of_one_account_share_a_limit(tmp_path, monkeypatch):
     assert pool[1][0] not in left and pool[2][0] in left        # same account rested together; unknown account still tried
     v = next(p for p in keys.view()["providers"] if p["env"] == "GROQ_API_KEY")
     assert "ONE Groq account" in v["shared_warning"]
+
+
+def test_account_remembered_after_error_text_is_gone(tmp_path, monkeypatch):
+    from autoapply import db, keys
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "o.db"); db.init()
+    for i, n in enumerate(["GROQ_API_KEY", "GROQ_API_KEY_2"]):
+        monkeypatch.setenv(n, f"gsk_orgtest{i}abcdefghijklmnop")
+    monkeypatch.setattr(keys, "alert", lambda *a, **k: None)
+    import autoapply.notify as nt; monkeypatch.setattr(nt, "send", lambda *a, **k: None)
+    pool = keys.candidates("GROQ_API_KEY", "m")
+    err = "Error code: 429 - Rate limit reached for model `m` in organization `org_ONE999` on tokens per minute (TPM): Limit 8000"
+    keys.mark(pool[1][0], "quota", err, "m")                    # key 2 learns its account...
+    with db.conn() as c:
+        c.execute("UPDATE api_keys SET last_error=NULL, models_out='{}'")   # ...then its error text is cleared
+    keys.mark(pool[0][0], "quota", err, "m")                    # key 1 hits the same account's limit
+    assert keys.candidates("GROQ_API_KEY", "m") == []           # both rest together

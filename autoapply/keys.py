@@ -15,9 +15,15 @@ from . import db
 from .settings import ROOT, TZ, now
 
 PROVIDERS = {
+    "MISTRAL_API_KEY": {"name": "Mistral (main AI, free)", "get": "https://console.mistral.ai/api-keys", "unit": "requests",
+                        "reset": "monthly: about 1 billion free tokens per month on the free Experiment plan",
+                        "tip": "Free Experiment plan (no card). About 1 request a second and very high tokens a minute, so the "
+                               "agents rarely wait. Note: on the free plan Mistral may use your requests to train its models."},
     "GEMINI_API_KEY": {"name": "Google Gemini", "get": "https://aistudio.google.com/apikey", "unit": "requests",
                        "per_day": 500, "reset": "daily (about 13:30 IST)",
-                       "tip": "Free per Google account/project. A key from another Google account doubles your daily AI."},
+                       "tip": "Free limits are per Google Cloud PROJECT and per model, not per key: keys from the same "
+                              "project share one allowance. AutoApply moves to the next Gemini model when one model's "
+                              "daily quota is used (gemma-4-31b-it allows 14,400 a day)."},
     "GROQ_API_KEY": {"name": "Groq", "get": "https://console.groq.com/keys", "unit": "tokens", "per_day": 200000,
                      "reset": "rolling 24 hours", "tip": "Free per Groq account. Each account gets its own daily tokens."},
     "SERPER_API_KEY": {"name": "Serper (Google search)", "get": "https://serper.dev/api-key", "unit": "searches",
@@ -44,6 +50,15 @@ def _init():
                      status TEXT DEFAULT 'ok', disabled INTEGER DEFAULT 0, models_out TEXT DEFAULT '{}',
                      used_day TEXT, used_today INTEGER DEFAULT 0, tokens_today INTEGER DEFAULT 0, total_uses INTEGER DEFAULT 0,
                      balance INTEGER, last_used TEXT, last_error TEXT, added_at TEXT)""")
+        c.execute("""UPDATE api_keys SET status='ok' WHERE env='MISTRAL_API_KEY' AND status='invalid'
+                     AND (last_error LIKE '%no active plan%' OR last_error LIKE '%402%')""")   # a 402 is per model, not the key
+        cols = [r[1] for r in c.execute("PRAGMA table_info(api_keys)")]
+        if "org" not in cols:                      # which account a key belongs to (keys of one account share its limits)
+            c.execute("ALTER TABLE api_keys ADD COLUMN org TEXT")
+        for kid, err in c.execute("SELECT kid, last_error FROM api_keys WHERE org IS NULL AND last_error IS NOT NULL").fetchall():
+            m = re.search(r"organi[sz]ation\s*`?([A-Za-z0-9_\-]{6,})`?", err or "", re.I)
+            if m:
+                c.execute("UPDATE api_keys SET org=? WHERE kid=?", (m.group(1), kid))
 
 
 def _slots(env_name: str) -> list[tuple[str, str]]:
@@ -135,8 +150,9 @@ def mark(kid: str, kind: str, error: str = "", model: str | None = None):
             c.execute("UPDATE api_keys SET models_out=?, last_error=? WHERE kid=?", (json.dumps(out_m), error[:300], kid))
             org = ORG.search(error or "")
             if org:                                   # keys from the same account share its limit: rest them together
-                for o in c.execute("SELECT kid, models_out, last_error FROM api_keys WHERE env=? AND kid!=?", (r["env"], kid)).fetchall():
-                    if org.group(1) in (o[2] or ""):
+                c.execute("UPDATE api_keys SET org=? WHERE kid=?", (org.group(1), kid))
+                for o in c.execute("SELECT kid, models_out, last_error, org FROM api_keys WHERE env=? AND kid!=?", (r["env"], kid)).fetchall():
+                    if o[3] == org.group(1) or org.group(1) in (o[2] or ""):
                         om = json.loads(o[1] or "{}"); om[model or "*"] = max(om.get(model or "*", ""), until)
                         c.execute("UPDATE api_keys SET models_out=? WHERE kid=?", (json.dumps(om), o[0]))
             msg = (f"{label} reached its free limit for {model or 'today'}; back at "
@@ -165,6 +181,8 @@ ORG = re.compile(r"organi[sz]ation\s*`?([A-Za-z0-9_\-]{6,})`?", re.I)
 
 def org_of(r) -> str | None:
     """The account a key belongs to, as the service named it in an error (Groq: 'organization `org_...`')."""
+    if r and r.get("org"):
+        return r["org"]
     m = ORG.search((r["last_error"] or "") if r else "")
     return m.group(1) if m else None
 
@@ -198,7 +216,7 @@ def view() -> dict:
                       "resting" if out_m and len(out_m) >= len(used_by.get(env_name, {1})) else "partly" if out_m else "ok")
             rows.append({"kid": kid, "n": i, "slot": slot, "last4": r["last4"], "status": status, "out": out_m,
                          "used": used, "cap": cap, "last_used": r["last_used"], "last_error": r["last_error"],
-                         "balance": r["balance"], "total": r["total_uses"]})
+                         "balance": r["balance"], "total": r["total_uses"], "org": r["org"] if "org" in r.keys() else None})
         working = sum(1 for x in rows if x["status"] in ("ok", "partly"))
         orgs = {}
         for x in rows:
@@ -278,8 +296,22 @@ def test(kid: str) -> dict:
                     c.execute("UPDATE api_keys SET balance=?, status=? WHERE kid=?", (int(bal), "ok" if bal > 0 else "used_up", kid))
                 return {"ok": bal > 0, "msg": f"{int(bal)} credits left this month"}
             return {"ok": a.ok, "msg": "works" if a.ok else f"HTTP {a.status_code}"}
+        if r["env"] == "MISTRAL_API_KEY":           # listing models works even with no plan: send one tiny request
+            t = requests.post("https://api.mistral.ai/v1/chat/completions", timeout=30,
+                              headers={"Authorization": f"Bearer {value}"},
+                              json={"model": "mistral-small-latest", "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}]})
+            if t.status_code == 401:
+                mark(kid, "invalid", t.text[:200]); return {"ok": False, "msg": "Mistral rejected this key"}
+            if t.status_code == 402:
+                return {"ok": False, "msg": "Mistral says 402: your free usage doesn't cover Mistral Small right now. See "
+                                            "admin.mistral.ai > Limits for what your free plan includes. AutoApply uses Gemini meanwhile."}
+            if t.ok:
+                with db.conn() as c:
+                    c.execute("UPDATE api_keys SET status='ok', last_error=NULL WHERE kid=?", (kid,))
+            return {"ok": t.ok or t.status_code == 429, "msg": "works" if t.ok else f"HTTP {t.status_code}: {t.text[:80]}"}
         base = {"GEMINI_API_KEY": "https://generativelanguage.googleapis.com/v1beta/openai/",
-                "GROQ_API_KEY": "https://api.groq.com/openai/v1", "OPENAI_API_KEY": "https://api.openai.com/v1"}[r["env"]]
+                "GROQ_API_KEY": "https://api.groq.com/openai/v1", "OPENAI_API_KEY": "https://api.openai.com/v1",
+                "MISTRAL_API_KEY": "https://api.mistral.ai/v1"}[r["env"]]
         m = requests.get(base.rstrip("/") + "/models", headers={"Authorization": f"Bearer {value}"}, timeout=20)
         if m.status_code in (400, 401, 403):
             mark(kid, "invalid", m.text[:200]); return {"ok": False, "msg": f"rejected ({m.status_code})"}
