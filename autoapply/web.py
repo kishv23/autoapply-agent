@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from . import db, ramp, tasks
+from . import db, notify, ramp, tasks
 from .sources import SOURCES
 from .settings import CONFIG, DATA, ROOT, SCREENSHOTS, env, load_companies, now, save_companies, todo_answers
 
@@ -40,6 +40,10 @@ def apply_overrides():
         if k in SETTABLE:
             sec, key, _ = SETTABLE[k]
             CONFIG[sec][key] = v
+    from . import admin
+    admin.apply_saved()                                     # your Admin changes win over config.yaml
+    off = set(CONFIG["apply"].get("off_sites") or [])      # a turned-off site stays off whatever a saved list says
+    CONFIG["apply"]["auto_sites"] = [k for k in CONFIG["apply"]["auto_sites"] if k not in off]
     set_roles(watched(), save=False)
 
 
@@ -50,7 +54,7 @@ def watched() -> list[str]:
 
 def set_roles(roles: list[str], save: bool = True):
     """Your 2-3 Settings keywords REPLACE the search everywhere: job boards, career pages, portals, title filter."""
-    roles = [re.sub(r"\s+", " ", r).strip() for r in roles if r and len(r.strip()) >= 2][:8]
+    roles = [re.sub(r"\s+", " ", r).strip() for r in roles if r and len(r.strip()) >= 2][:16]
     if not roles:
         return
     CONFIG["search"]["keywords"] = list(roles)
@@ -102,7 +106,8 @@ def maybe_auto_search():
     """Called when you open Jobs: searches by itself if the last search is older than search.auto_refresh_minutes."""
     import time as _t
     mins = CONFIG["search"].get("auto_refresh_minutes", 180)
-    if tasks.running("search"):
+    from . import scheduler
+    if tasks.running("search") or scheduler.busy_applying():
         return
     if _t.time() - (db.get_settings().get("last_search") or 0) > mins * 60:
         tasks.submit("search", search_everything)
@@ -142,7 +147,7 @@ def sources_view():
 def settings_view():
     return {k: CONFIG[sec].get(key) for k, (sec, key, _) in SETTABLE.items()} | {
         "all_sites": [k for k, v in SOURCES.items() if v["kind"] != "feed"] + ["other"],
-        "keys": {"GEMINI_API_KEY": bool(env("GEMINI_API_KEY")), "GROQ_API_KEY": bool(env("GROQ_API_KEY")),
+        "keys": {"MISTRAL_API_KEY": bool(env("MISTRAL_API_KEY")), "GEMINI_API_KEY": bool(env("GEMINI_API_KEY")), "GROQ_API_KEY": bool(env("GROQ_API_KEY")),
                  "OPENAI_API_KEY": bool(env("OPENAI_API_KEY") and not env("OPENAI_API_KEY", "").endswith("...")),
                  "SERPER_API_KEY": bool(env("SERPER_API_KEY") or env("FIRECRAWL_API_KEY")),
                  "FIRECRAWL_API_KEY": bool(env("FIRECRAWL_API_KEY")),
@@ -170,7 +175,7 @@ def health():
     from .apply.browser import channel as _ch
     add(f"{'Microsoft Edge' if _ch() == 'msedge' else 'Google Chrome'} found", chrome_exe(),
         "Install it, or switch the browser in Settings")
-    add("AI key set (Gemini / Groq / OpenAI)", env("GEMINI_API_KEY") or env("GROQ_API_KEY") or
+    add("AI key set (Mistral / Gemini / Groq / OpenAI)", env("MISTRAL_API_KEY") or env("GEMINI_API_KEY") or env("GROQ_API_KEY") or
         (env("OPENAI_API_KEY") and not env("OPENAI_API_KEY", "").endswith("...")), "Add a key in .env")
     add("Resume file present", (ROOT / CONFIG["apply"]["resume_pdf"]).exists(), "Upload it in Settings")
     add("Answers complete", not todo_answers(), "Fill the TODO lines in data/answers.yaml")
@@ -235,8 +240,215 @@ def overview():
         "captcha": _captcha_state(), "health": health(), "roles": watched(), "extension": _ext_state(),
         "sources": {k: {"name": v["name"], "host": v["host"], "kind": v["kind"]} for k, v in SOURCES.items()},
         "keys": _keys_state(), "results": __import__("autoapply.quality", fromlist=["results"]).results(),
+        "learning": db.learning_stats(), "blockers": _safe(blockers, []),
         "asks": __import__("autoapply.extension_api", fromlist=["asks_view"]).asks_view(),
     }
+
+
+def _safe(fn, default):
+    try:
+        return fn()
+    except Exception as e:
+        print("  !", fn.__name__, e)
+        return default
+
+
+def blockers() -> list[dict]:
+    """Everything that stops the agent right now, each with what YOU do about it. Shown as a red banner on every page and
+    sent as a notification, so the agent never sits stuck in silence."""
+    import time as _t
+    from . import extension_api as X, keys
+    out = []
+    def add(level, title, fix, link="", key=None):
+        out.append({"level": level, "title": title, "fix": fix, "link": link, "key": key or title})
+    on = STATE.get("bot_on")
+    # 1. AI keys
+    try:
+        for p in keys.view()["providers"]:
+            if not p["in_use"]:
+                continue
+            nm = p["name"].split(" (")[0]
+            for k in p["keys"]:
+                if k["status"] == "invalid":
+                    add("error", f"{nm} key {k['n']} (…{k['last4']}) was rejected", "It was deleted or mistyped. Re-enter it "
+                        "in API keys (left menu) (or make a new one at aistudio.google.com/apikey).", "fix", f"inv-{k['kid']}")
+            if p["keys"] and p["working"] == 0:
+                until = min((u for k in p["keys"] for u in (k.get("out") or {}).values()), default="")
+                add("error", f"All {nm} keys are out of quota", (f"They come back by themselves around {until[11:16]}. " if until else "") +
+                    "To keep going now, add a key from another Google Cloud project in API keys (left menu).", "fix", "ai-out")
+    except Exception:
+        pass
+    if not (env("GEMINI_API_KEY") or env("GROQ_API_KEY") or env("MISTRAL_API_KEY")):
+        add("error", "No AI key", "Add a Gemini key in API keys (left menu).", "#/keys")
+    err_at, ok_at = X.STATE.get("ai_error_at", 0), X.STATE.get("ai_ok_at", 0)
+    if err_at > ok_at and _t.time() - err_at < 600 and (_t.time() - ok_at > 120):
+        e = X.STATE.get("ai_error", "")
+        fix = ("The key was refused: re-enter it in API keys (left menu)." if re.search(r"401|403|invalid|API key not valid", e, re.I) else
+               "The AI is overloaded or over its per-minute limit. The agent waits and retries by itself; if this stays for "
+               "10 minutes, add another Gemini key in API keys (left menu).")
+        add("warn", "The AI isn't answering", f"{fix} (last error: {e[:120]})", "fix", "ai-busy")
+    # 2. the Edge extension
+    if CONFIG["apply"].get("mode", "extension") == "extension":
+        seen = X.STATE.get("last_seen", 0)
+        if on and _t.time() - seen > 90:
+            add("error", "The Edge extension isn't connected",
+                "Open Microsoft Edge (keep it open), go to edge://extensions, press Reload on AutoApply, and check its "
+                "Errors button. Also turn off Sleeping tabs for this site in Edge settings.", "fix", "ext")
+    # 3. nothing to do / blocked
+    if on:
+        from . import ramp
+        queued = db.rows("SELECT COUNT(*) n FROM applications WHERE status='approved'")[0]["n"]
+        if ramp.remaining_today() > 0 and not X.SESSIONS:
+            why = X.STATE.get("why") or ""
+            if queued == 0 and not [t for t in tasks.running() if t["name"] == "search"]:
+                add("warn", "No jobs left in line", "The agent is searching for more by itself. You can also press Run now > "
+                    "Find jobs.", "fix", "empty")
+            elif why.startswith("pausing") and _t.time() - X.STATE.get("why_at", 0) < 180:
+                add("info", "Next job in a moment", why[:120].capitalize() + ": a normal pause on job portals so your "
+                    "accounts look like a person applying. Company-site jobs go in between.", "", "pause")
+            elif why and "busy" not in why and _t.time() - X.STATE.get("why_at", 0) < 180:
+                add("warn", "Nothing it may send right now: it needs more jobs",
+                    why[:220] + ". The agent is fine; the jobs left are on sites at their daily safety limit (they go "
+                    "tomorrow). Fix searches all your company job boards now for more.", "fix", "why")
+        if not ramp.in_working_hours():
+            add("info", "Outside working hours", "The agent starts again inside your working hours (Settings).", "#/settings")
+    for s in list(X.SESSIONS.values()):
+        idle, age = _t.time() - s.get("last_contact", _t.time()), _t.time() - s.get("started", _t.time())
+        if idle > 60 or age > 2 * int(CONFIG["apply"].get("max_seconds_per_application", 150)):
+            add("error", f"The agent looks stuck on {s['job']['company']}",
+                f"No progress for {int(min(idle, age))} s. Press Fix: it is set aside (retried later) and the next job starts.",
+                "fix", "stuck")
+    # 4. applications that need your hand
+    n = len(getattr(X, "ASKS", {}) or {})
+    if n:
+        add("warn", f"The agent asked you {n} question{'s' if n > 1 else ''}", "Answer in Needs you; it carries on straight after.",
+            "#/queue", "asks")
+    return out
+
+
+def fix_agent(key: str | None = None) -> dict:
+    """The banner's Fix button: does every repair the agent can do by itself, then says what (if anything) only you can do."""
+    import time as _t
+    from . import extension_api as X, keys, llm
+    did, you = [], []
+    # 1. an application that stopped moving: set it aside (retried later) so the line moves
+    for s in list(X.SESSIONS.values()):
+        idle = _t.time() - s.get("last_contact", _t.time())
+        age = _t.time() - s.get("started", _t.time())
+        if idle > 30 or age > 2 * int(CONFIG["apply"].get("max_seconds_per_application", 150)) or key == "stuck":
+            X._needs(s, "set aside by Fix: it had stopped moving (it is retried later)", "stuck")
+            did.append(f"Set aside the stuck application at {s['job']['company']} (it is retried later)")
+    # 2. pauses that were the agent's own fault
+    n = db.lift_slip_pauses()
+    if n:
+        did.append(f"Lifted {n} site pause(s) caused by the agent's own slips")
+    # 3. AI keys: test the ones marked rejected or resting (in the background: Fix answers at once)
+    def _keys_check():
+      try:
+          for p in keys.view()["providers"]:
+              if not p["in_use"]:
+                  continue
+              for k in p["keys"]:
+                  if k["status"] in ("invalid", "resting", "partly", "used_up"):
+                      r = keys.test(k["kid"])
+                      nm = p["name"].split(" (")[0]
+                      if r.get("ok"):
+                          tasks.log(f"[fix] {nm} key {k['n']} tested: working again")
+                      elif k["status"] == "invalid":
+                          you.append(f"{nm} key {k['n']} (…{k['last4']}) is rejected: re-enter it on the API keys page")
+          X.STATE["ai_error_at"] = 0
+          llm.AGENT["active_until"] = _t.time() + 90
+      except Exception as e:
+          tasks.log(f"[fix] key check failed: {str(e)[:80]}")
+    tasks.submit("key_check", _keys_check)
+    did.append("Re-testing your AI keys in the background")
+
+    # 4. the batch: back on if today's batch was started and isn't finished
+    from . import ramp
+    if not STATE.get("bot_on") and db.get_settings().get("batch_day") == now().strftime("%Y-%m-%d") and ramp.remaining_today() > 0:
+        start_bot(); did.append("Turned today's batch back on")
+    # 5. nothing that may go now: find more (company boards have no daily limit), right away
+    why = X._why_none()
+    nothing = "none can go now" in why or "no jobs in line" in why
+    if nothing:
+        you.append("Nothing is broken: " + why + ". Those go out tomorrow; more jobs are needed for today")
+        if not tasks.running("search") and not tasks.running("boards_now"):
+            def boards_now():
+                from .discovery import directory
+                with db.conn() as c:                 # re-read every board that has had roles for you, now
+                    c.execute("UPDATE boards SET checked_at=NULL WHERE matches > 0")
+                r = directory.sweep(limit=1500, workers=8)
+                scoring_run = __import__("autoapply.scoring", fromlist=["run"])
+                try:
+                    scoring_run.run()
+                except Exception as e:
+                    print("  ! scoring:", e)
+                tasks.log(f"[fix] company boards re-read: {r['new_jobs']} new jobs for you")
+                X.ring()
+            tasks.submit("boards_now", boards_now)
+            did.append("Searching all your company job boards now (no daily limit there): new matches start as soon as they're found")
+        else:
+            did.append("A job search is already running: new matches start as soon as they're found")
+    # 6. wake the extension; if it doesn't answer, that part is yours
+    X.ring()
+    if CONFIG["apply"].get("mode", "extension") == "extension" and _t.time() - X.STATE.get("last_seen", 0) > 90:
+        you.append("Edge isn't talking to AutoApply: open Microsoft Edge, go to edge://extensions and press Reload on "
+                   "AutoApply (keep Edge open)")
+    else:
+        did.append("Woke the agent: the next job starts now")
+    STATE["_told"] = {}
+    tasks.log("[fix] " + "; ".join(did + [f"YOU: {y}" for y in you]))
+    return {"ok": True, "did": did, "you": you}
+
+
+def watchdog():
+    """Runs every minute, like an employee checking in: wakes the extension if it should be working, and tells you (log +
+    phone) about anything only you can fix, once per problem per 30 minutes."""
+    import time as _t
+    from . import extension_api as X
+    # jobs waiting to be checked go into the line right away (a rule check: no AI unless scoring.ai_gate is on)
+    if _t.time() - STATE.get("_cleaned", 0) > 600:         # every 10 min: the line re-checked against your rules
+        STATE["_cleaned"] = _t.time()
+        _safe(db.clean_queue, None)
+    try:
+        want = int(db.get_settings().get("upnext_size") or 50)
+        if STATE.get("bot_on") and _t.time() - STATE.get("_refill", 0) > 900 and not tasks.running("search") \
+                and not tasks.running("boards_now"):
+            from . import admin, scheduler
+            ready = admin.up_next(5)["total"]
+            if ready < want:
+                STATE["_refill"] = _t.time()
+                if scheduler.busy_applying():          # while applying: only the light company-board sweep (no AI, no portals)
+                    def boards_now():
+                        from .discovery import directory
+                        r = directory.sweep(limit=400, workers=4)
+                        tasks.log(f"[search agent] Up next had {ready} of {want}: {r.get('new_jobs', 0)} new jobs from company boards")
+                    tasks.submit("boards_now", boards_now)
+                else:
+                    tasks.log(f"[search agent] Up next has {ready} of {want}: searching for more")
+                    tasks.submit("search", search_everything)
+    except Exception as e:
+        print("  ! refill:", e)
+    waiting = db.rows("SELECT COUNT(*) n FROM jobs WHERE verdict='new' AND dup_of IS NULL")[0]["n"]
+    if waiting and not tasks.running("score_now"):
+        def score_now():
+            from . import scoring
+            r = scoring.run(limit=30 if CONFIG["scoring"].get("ai_gate") else 3000)
+            if r.get("queued"):
+                tasks.log(f"[agent] {r['queued']} more jobs in line (checked {r['queued'] + r['rejected']} waiting jobs)")
+                X.ring()
+        tasks.submit("score_now", score_now)
+    if STATE.get("bot_on") and not X.SESSIONS:
+        X.ring()
+    seen = STATE.setdefault("_told", {})
+    for b in blockers():
+        if b["level"] == "error" and _t.time() - seen.get(b["key"], 0) > 1800:
+            seen[b["key"]] = _t.time()
+            tasks.log(f"[needs you] {b['title']}: {b['fix']}")
+            try:
+                notify.send(f"AutoApply needs you: {b['title']}. {b['fix']}")
+            except Exception:
+                pass
 
 
 def _keys_state():
@@ -258,7 +470,7 @@ def _ext_state():
                 "max_steps": CONFIG["apply"].get("max_steps", 30), "stage": c.get("stage"), "pct": c.get("pct", 0),
                 "log": c.get("log", [])[-8:][::-1], "host": c.get("host"), "url": c.get("url"), "filled": c.get("filled", 0),
                 "secs": int(_t.time() - c.get("started", _t.time())), "app_id": c["app_id"], "agent": c.get("agent", "Agent"),
-                "lane": c.get("lane", "careers"), "waiting_for_you": c.get("ask") in X.ASKS}
+                "lane": c.get("lane", "careers"), "waiting_for_you": c.get("ask") in X.ASKS, "roles": c.get("roles", {})}
     agents = sorted((card(c) for c in X.SESSIONS.values()), key=lambda a: (a["lane"] != "portal", a["agent"]))
     cur = next(iter(X.SESSIONS.values()), None)
     queued = db.rows("SELECT COUNT(*) n FROM applications WHERE status='approved'")[0]["n"]
@@ -291,7 +503,7 @@ def _ext_state():
                         "max_steps": CONFIG["apply"].get("max_steps", 30), "stage": cur.get("stage"), "pct": cur.get("pct", 0),
                         "log": cur.get("log", [])[-8:][::-1], "host": cur.get("host"), "url": cur.get("url"),
                         "filled": cur.get("filled", 0), "secs": int(_t.time() - cur.get("started", _t.time())),
-                        "app_id": cur["app_id"]} if cur else None,
+                        "app_id": cur["app_id"], "roles": cur.get("roles", {})} if cur else None,
             "agents": agents, "team": X.team(),
             "idle": idle, "priority": len(X.STATE["priority"]), "queued": queued, "next": nxt,
             "today": {"sent": sent, "target": target}, "recent": X.STATE["recent"][:6], "batch": _batch(sent, target, queued),
@@ -393,6 +605,111 @@ JOB_VIEWS = {     # every view hides copies of the same opening (jobs.dup_of)
 SENT = "('applied','acknowledged','assessment','interview','offer','rejected')"
 
 
+def insights() -> dict:
+    """The numbers behind the Sent tracker charts: per day, per portal (which converts best), the funnel, role
+    families, hour of day, and how the agent itself is doing."""
+    from collections import Counter, defaultdict
+    from datetime import timedelta
+    from .filters import family_of
+    from .quality import SENT
+    today = now().date()
+    q = ",".join("?" * len(SENT))
+    sent = db.rows(f"""SELECT a.id, a.status, a.channel, a.applied_at, a.note, j.title, j.source,
+        (SELECT GROUP_CONCAT(e.category) FROM emails e WHERE e.application_id=a.id AND e.direction='in') cats,
+        (SELECT MIN(e.received_at) FROM emails e WHERE e.application_id=a.id AND e.direction='in' AND e.category!='other') first_reply
+        FROM applications a JOIN jobs j ON j.id=a.job_id WHERE a.status IN ({q}) AND a.applied_at IS NOT NULL""", SENT)
+    def outcome(r):
+        c = set((r["cats"] or "").split(",")) | {r["status"]}
+        return {"replied": bool(c & {"acknowledged", "rejected", "assessment", "interview", "offer"}),
+                "ack": "acknowledged" in c, "rej": "rejected" in c, "pos": bool(c & {"assessment", "interview", "offer"}),
+                "offer": "offer" in c}
+    # per day (14 days), agent vs you
+    days = []
+    for i in range(13, -1, -1):
+        d = (today - timedelta(days=i)).isoformat()
+        rs = [r for r in sent if (r["applied_at"] or "").startswith(d)]
+        you = sum(1 for r in rs if (r["note"] or "").startswith("applied by you") or r["source"] == "your_email")
+        days.append({"d": d, "agent": len(rs) - you, "you": you,
+                     "target": ramp.daily_target(today - timedelta(days=i)) if hasattr(ramp, "daily_target") else None})
+    while len(days) > 7 and not days[0]["agent"] and not days[0]["you"]:     # start at your first day
+        days.pop(0)
+    # per portal
+    port = defaultdict(lambda: {"sent": 0, "replied": 0, "ack": 0, "rej": 0, "pos": 0, "offer": 0, "reply_days": []})
+    fam = defaultdict(lambda: {"sent": 0, "replied": 0, "pos": 0})
+    hours = defaultdict(lambda: {"sent": 0, "replied": 0})
+    for r in sent:
+        o, p = outcome(r), port[r["channel"] or "other"]
+        p["sent"] += 1
+        for k in ("replied", "ack", "rej", "pos", "offer"):
+            p[k] += o[k]
+        if r["first_reply"] and r["applied_at"]:
+            try:
+                from datetime import datetime as _dt
+                gap = (_dt.fromisoformat(r["first_reply"][:19]) - _dt.fromisoformat(r["applied_at"][:19])).total_seconds() / 86400
+                if gap >= 0:                         # a reply dated before the send = you applied yourself earlier
+                    p["reply_days"].append(gap)
+            except Exception:
+                pass
+        f = fam[family_of(r["title"]) or "Other"]; f["sent"] += 1; f["replied"] += o["replied"]; f["pos"] += o["pos"]
+        h = hours[int((r["applied_at"] or "T00")[11:13] or 0)]; h["sent"] += 1; h["replied"] += o["replied"]
+    portals = []
+    for k, p in port.items():
+        rd = p.pop("reply_days")
+        portals.append({"site": k, **p, "reply_rate": round(100 * p["replied"] / p["sent"], 1) if p["sent"] else 0,
+                        "interview_rate": round(100 * p["pos"] / p["sent"], 1) if p["sent"] else 0,
+                        "days_to_reply": round(sum(rd) / len(rd), 1) if rd else None})
+    portals.sort(key=lambda x: (-x["interview_rate"], -x["reply_rate"], -x["sent"]))
+    # funnel
+    jobs = {r["verdict"]: r["n"] for r in db.rows("SELECT verdict, COUNT(*) n FROM jobs WHERE dup_of IS NULL GROUP BY verdict")}
+    tot = Counter()
+    for r in sent:
+        for k, v in outcome(r).items():
+            tot[k] += v
+    funnel = [("Found", sum(jobs.values())), ("Matched your roles", jobs.get("queued", 0)), ("Sent", len(sent)),
+              ("Any reply", tot["replied"]), ("Test / interview", tot["pos"]), ("Offer", tot["offer"])]
+    # the agent itself (last 7 days)
+    since = (today - timedelta(days=7)).isoformat()
+    att = db.rows("SELECT COUNT(DISTINCT application_id) n FROM events WHERE kind='attempt' AND ts >= ?", (since,))[0]["n"]
+    ok = sum(1 for r in sent if (r["applied_at"] or "") >= since and not (r["note"] or "").startswith("applied by you"))
+    stuck = db.rows("""SELECT detail FROM events WHERE kind='status' AND ts >= ? AND (detail LIKE 'needs_you:%' OR detail LIKE 'skipped:%')""", (since,))
+    def reason(t):
+        t = re.sub(r"^\w+: ", "", t or "").lower()
+        for k, lab in [("sign in", "site wants you to sign in"), ("captcha", "CAPTCHA"), ("closed", "job closed"),
+                       ("weak fit", "weak fit (Prepper)"), ("took over", "form took too long"), ("stopped changing", "page stopped changing"),
+                       ("couldn't find a way", "no Apply button found"), ("lost the application", "tab lost"),
+                       ("pays about", "pay below your floor"), ("question", "a question only you can answer"),
+                       ("same job", "duplicate"), ("only on", "find-only site (WWR)"), ("by you", "skipped / removed by you"),
+                       ("turned off", "site turned off (Shine)"), ("already applied to", "2-per-company limit"),
+                       ("expired", "job closed"), ("password", "site wants you to sign in"), ("questions tab", "a question only you can answer"),
+                       ("ai unavailable", "AI busy"), ("error", "agent error"), ("posted over", "old posting"), ("tab was closed", "tab lost"),
+                       ("hidden goog", "bad link")]:
+            if k in t:
+                return lab
+        return "other"
+    secs = [r["secs"] for r in X_recent() if r.get("secs")]
+    agent = {"attempted": att, "sent": ok, "success_rate": round(100 * ok / att) if att else None,
+             "avg_secs": round(sum(secs) / len(secs)) if secs else None,
+             "reasons": Counter(reason(r["detail"]) for r in stuck).most_common(8)}
+    week0 = today - timedelta(days=today.weekday())
+    wk = [r for r in sent if (r["applied_at"] or "") >= week0.isoformat()]
+    goal = int((CONFIG.get("quality") or {}).get("interviews_per_week", 21))
+    streak = 0
+    for d in reversed(days[:-1]):
+        if d["target"] and d["agent"] + d["you"] >= d["target"]:
+            streak += 1
+        else:
+            break
+    return {"days": days, "portals": portals, "funnel": funnel, "families": [{"family": k, **v} for k, v in
+            sorted(fam.items(), key=lambda kv: -kv[1]["sent"])], "hours": [{"h": h, **hours[h]} for h in range(24)],
+            "agent": agent, "week": {"sent": len(wk), "interviews": sum(outcome(r)["pos"] for r in wk), "goal": goal,
+                                     "streak": streak}}
+
+
+def X_recent():
+    from . import extension_api as X
+    return X.STATE.get("recent") or []
+
+
 def tracker(q):
     """Everything you've sent: counts (today / week / all) by source + the list with proof."""
     from datetime import timedelta
@@ -422,8 +739,11 @@ def tracker(q):
         m = re.search(r'confirmation: "(.*)"', r["note"] or "")
         r["proof"] = m.group(1) if m else ""
         r["screenshot_url"] = f"/shots/{Path(r['screenshot']).name}" if r.get("screenshot") else None
-        r["reply"] = (db.rows("SELECT category, subject FROM emails WHERE application_id=? ORDER BY received_at DESC LIMIT 1",
-                              (r["id"],)) or [None])[0]
+        rep = (db.rows("""SELECT category, subject, from_addr, account, gmail_id, received_at FROM emails
+                          WHERE application_id=? AND direction='in' ORDER BY received_at DESC LIMIT 1""", (r["id"],)) or [None])[0]
+        if rep and rep.get("gmail_id") and rep.get("account"):
+            rep["gmail_url"] = f"https://mail.google.com/mail/u/{rep['account']}/#all/{rep['gmail_id']}"
+        r["reply"] = rep
     return {"today": cnt("AND a.applied_at LIKE ?", (f"{today.isoformat()}%",)), "week": cnt("AND a.applied_at >= ?", (week0,)),
             "all": cnt(), "by_source": by_src, "days": days, "rows": rows, "day": day,
             "attempts_today": db.rows("SELECT COUNT(*) n FROM events WHERE kind='attempt' AND ts LIKE ?",
@@ -550,6 +870,19 @@ def start_bot():
               + ("any time" if list(h) == [0, 24] else f"{h[0]}:00-{h[1]}:00") + ").")
 
 
+def _drop_off_sites():
+    """Jobs already in line from a site you turned off are taken out (kept in Jobs with a note)."""
+    from .settings import off_site
+    n = 0
+    for r in db.rows("""SELECT a.id, a.channel, j.source, j.ats, j.url, j.apply_url FROM applications a JOIN jobs j ON j.id=a.job_id
+                        WHERE a.status IN ('approved','awaiting_approval','needs_you')"""):
+        k = off_site(r)
+        if k:
+            db.set_status(r["id"], "skipped", f"{k} is turned off (Settings): not applied", force=True); n += 1
+    if n:
+        tasks.log(f"Took {n} job(s) out of the line: their site is turned off")
+
+
 def start_batch():
     """The one button: apply to today's remaining limit in one go. Every match is approved, the agent team starts, a job
     with a hurdle (question, CAPTCHA, login) is set aside in Needs you and the next one goes, and it stops by itself when
@@ -563,10 +896,13 @@ def start_batch():
     for i in ids:
         db.set_status(i, "approved", "approved by you (today's batch)", force=True)
     db.put_setting("batch_day", now().strftime("%Y-%m-%d"))
+    db.lift_slip_pauses()
     start_bot()
+    from . import extension_api as X
+    X.ring()                                                    # the extension starts the first job this second
     queued = db.rows("SELECT COUNT(*) n FROM applications WHERE status='approved'")[0]["n"]
     tasks.log(f"Today's batch started: {left} applications to send ({queued} jobs in line; more are searched as it goes).")
-    if queued < left:
+    if queued == 0:                                   # only when there's nothing at all to send; otherwise apply first
         tasks.submit("search", lambda: search_everything(), )
     return {"ok": True, "left": left, "queued": queued}
 
@@ -630,7 +966,7 @@ def post(path, body):
     if path.startswith("/api/ext/"):
         from . import extension_api as X
         fn = {"hello": X.hello, "next": X.next_job, "step": X.step, "finish": X.finish, "logins": X.logins,
-              "parked": X.parked}.get(path.rsplit("/", 1)[1])
+              "parked": X.parked, "wait": X.wait}.get(path.rsplit("/", 1)[1])
         if not fn:
             raise KeyError(path)
         return fn(body)
@@ -774,6 +1110,11 @@ def post(path, body):
     m = re.fullmatch(r"/api/run/(\w+)", path)
     if m:
         return run_action(m.group(1), body)
+    if path == "/api/admin":
+        from . import admin
+        return admin.act(body)
+    if path == "/api/agent/fix":
+        return fix_agent(body.get("key"))
     if path == "/api/batch/start":
         if not resume_info()["confirmed"]:
             return {"need_resume": True, "resume": resume_info()}
@@ -846,6 +1187,32 @@ def post(path, body):
 
 
 def get(path, q):
+    if path == "/api/upnext":
+        from . import admin
+        n = int(q.get("n") or db.get_settings().get("upnext_size") or 50)
+        if q.get("n"):
+            db.put_setting("upnext_size", n)
+        return admin.up_next(max(5, min(200, n)))
+    if path == "/api/admin":
+        from . import admin
+        return admin.view()
+    if path.startswith("/api/admin/"):
+        from . import admin
+        part = path.split("/")[3]
+        if part == "live":
+            return admin.live()
+        if part == "pipeline":
+            return admin.pipeline()
+        if part == "apps":
+            return admin.apps(q.get("q", ""))
+        if part == "app":
+            return admin.app_detail(int(path.split("/")[4]))
+        if part == "brain":
+            return admin.brain()
+        if part == "needs":
+            return admin.needs_you()
+        if part == "ai":
+            return admin.ai_view()
     if path == "/api/overview":
         return overview()
     if path == "/api/accounts":
@@ -857,6 +1224,8 @@ def get(path, q):
         return application(int(m.group(1)))
     if path == "/api/jobs":
         return jobs_list(q)
+    if path == "/api/insights":
+        return insights()
     if path == "/api/tracker":
         return tracker(q)
     if path == "/api/questions":
@@ -955,6 +1324,9 @@ def serve(port: int = 8600, open_browser: bool = True, with_bot: bool = True):
     tasks.capture_stdout()
     db.init()
     apply_overrides()
+    n = db.lift_slip_pauses()
+    if n:
+        tasks.log(f"Lifted {n} site pause(s) caused by the agent's own slips (not by the sites)")
     db.repair()      # stale 'connecting' states, old CAPTCHA mix-ups, Indeed-hosted forms
     if not db.get_settings().get("roles_added_dec8"):
         # you asked (8 Dec) for more roles so there are enough fitting jobs each day
@@ -963,6 +1335,101 @@ def serve(port: int = 8600, open_browser: bool = True, with_bot: bool = True):
         set_roles(have + [r for r in add if r.lower() not in {h.lower() for h in have}])
         db.put_setting("roles_added_dec8", True)
         print("  roles now:", ", ".join(watched()))
+    if not db.get_settings().get("recovered_hidden_links_v1"):
+        # older searches kept jobs whose only link was a coded Google redirect: find their real pages once
+        db.put_setting("recovered_hidden_links_v1", True)
+        tasks.submit("recover_links", lambda: __import__("autoapply.discovery.search", fromlist=["recover_hidden"]).recover_hidden())
+    if not db.get_settings().get("role_families_dec9"):
+        # you asked (9 Dec, 21:42): AI engineering, GTM, data analyst, product and SDE roles (intern / fresher, every
+        # common title), nothing paying under ₹35,000 a month. Jobs turned down for their title get a second look.
+        set_roles(["AI engineer intern", "machine learning intern", "GTM engineer", "growth intern", "founder's office",
+                   "data analyst intern", "business analyst intern", "product intern", "associate product manager",
+                   "product analyst", "SDE intern", "software engineer intern", "full stack developer intern"])
+        with db.conn() as c:
+            n = c.execute("""UPDATE jobs SET verdict='new' WHERE verdict='rejected' AND
+                             (score_reason LIKE 'title not a target role%' OR score_reason LIKE '%not your role%')""").rowcount
+        db.put_setting("role_families_dec9", True)
+        tasks.log(f"Roles now: AI engineering, GTM, data analyst, product, SDE (intern/fresher). {n} earlier jobs get a second look.")
+    from .filters import any_eligibility
+    if any_eligibility() and not db.get_settings().get("any_eligibility_reopened"):
+        with db.conn() as c:                   # jobs turned down only for location / experience / fit get their chance
+            n = c.execute("""UPDATE jobs SET verdict='new' WHERE verdict='rejected' AND (score_reason LIKE 'outside India%'
+                             OR score_reason LIKE '%years of experience%' OR score_reason LIKE 'weak fit%')""").rowcount
+            m = c.execute("""UPDATE applications SET status='approved', note='back in line: you apply even where not eligible'
+                             WHERE status='skipped' AND applied_at IS NULL AND (note LIKE '%weak fit%' OR note LIKE '%years of experience%'
+                             OR note LIKE '%remote only for people%' OR note LIKE '%not your level%' AND note NOT LIKE '%role%')""").rowcount
+        db.put_setting("any_eligibility_reopened", True)
+        tasks.log(f"Applying even where not eligible: {n} jobs get a second look, {m} back in line")
+    if not db.get_settings().get("fix_email_matches_v1"):
+        try:
+            from .inbox.gmail import fix_wrong_matches
+            n = fix_wrong_matches()
+            db.put_setting("fix_email_matches_v1", True)
+            if n:
+                tasks.log(f"Fixed {n} email(s) that were matched to the wrong job (re-homed to the right company)")
+        except Exception as e:
+            print("  ! fix_email_matches:", e)
+    try:                                           # your drag-and-drop order (Jobs > Up next) survives a restart
+        from . import extension_api as _X
+        _X.STATE["priority"] = [int(x) for x in json.loads(db.get_settings().get("your_order") or "[]")]
+    except Exception:
+        pass
+    if not db.get_settings().get("closed_for_good_v1"):
+        from . import extension_api as X           # jobs already found closed: closed for good, with every copy of them
+        n = 0
+        for r in db.rows("""SELECT DISTINCT job_id FROM applications WHERE status='skipped' AND (note LIKE 'closed%'
+                            OR note LIKE 'job is closed%' OR note LIKE '%the job page says it is closed%')"""):
+            n += X.mark_closed(r["job_id"], "closed (found earlier)")
+        db.put_setting("closed_for_good_v1", True)
+        if n:
+            tasks.log(f"{n} copies of jobs already found closed were taken out of the line for good")
+    from .filters import all_roles
+    if all_roles() and not db.get_settings().get("all_roles_v1"):
+        with db.conn() as c:
+            n = c.execute("""UPDATE jobs SET verdict='new' WHERE verdict='rejected' AND (score_reason LIKE 'title not a target role%'
+                             OR score_reason LIKE '%not one of your role%' OR score_reason LIKE '%not your role%')""").rowcount
+        db.put_setting("all_roles_v1", True)
+        tasks.log(f"Every role is on (no role family picked): {n} jobs turned down for their title get another look")
+    if not db.get_settings().get("job_filters_v1"):
+        from . import jobfilters                # 13 Dec: your filters (Admin) decide; the line is checked against them once now
+        r = jobfilters.apply_to_line()
+        db.put_setting("job_filters_v1", True)
+        tasks.log(f"Your job filters are on: {r['set_aside']} jobs set aside (senior / manager / too many years), "
+                  f"{r['back_in_line']} back in line. Change them in Admin.")
+    if not db.get_settings().get("recover_stuck_and_stale_v1"):
+        # 14 Dec: "It has to apply to 100 jobs a day somehow." Two big pools were parked for reasons that no longer
+        # hold: jobs the agent got STUCK on (mostly bugs since fixed — ATS cap counting, closed-detection, resume box,
+        # top-to-bottom filling), and jobs skipped for a pay floor you have since removed (₹0 now). Give them back,
+        # except the account-only sites (iCIMS, SuccessFactors, Taleo), the ones you turned off, and find-only sites.
+        off = (set(CONFIG["apply"].get("manual_sites", [])) | set(CONFIG["apply"].get("off_sites", []))
+               | set(CONFIG["apply"].get("find_only_sites", [])))
+        ph = ",".join("?" * len(off)) or "''"
+        with db.conn() as c:
+            s = c.execute(f"""UPDATE applications SET status='approved', need=NULL, updated_at=?,
+                  note='back in line: the agent got stuck earlier (engine since fixed) — trying again'
+                  WHERE status='needs_you' AND need='stuck' AND channel NOT IN ({ph})
+                  AND (SELECT COUNT(*) FROM events e WHERE e.application_id=applications.id AND e.kind='attempt')<3""",
+                  (db.ts(), *off)).rowcount
+            p = c.execute("""UPDATE applications SET status='approved', updated_at=?,
+                  note='back in line: no pay floor anymore (you removed the minimum stipend)'
+                  WHERE status='skipped' AND applied_at IS NULL
+                  AND (note LIKE '%pays about%' OR note LIKE '%pay below%') AND note NOT LIKE '%closed%'""",
+                  (db.ts(),)).rowcount
+        db.put_setting("recover_stuck_and_stale_v1", True)
+        try:
+            from . import jobfilters               # re-check the recovered jobs against your Admin filters
+            jobfilters.apply_to_line()
+        except Exception as e:
+            print("  ! recover re-filter:", e)
+        if s or p:
+            tasks.log(f"Back in line for applying: {s} jobs the agent had got stuck on, {p} skipped over a pay floor "
+                      f"you removed. They go out on their sites' own schedule.")
+    _drop_off_sites()
+    def _fold():                                # in the background: the dashboard opens at once
+        n = db.dedupe_existing()
+        if n:
+            tasks.log(f"Folded {n} job(s) that were saved twice (same link, or same role at the same company)")
+    threading.Thread(target=_fold, daemon=True, name="dedupe").start()
     if not db.get_settings().get("ramp_45_90_150"):
         # you asked (8 Dec, 14:52): today 45, tomorrow 90, then 150 a day from day 3 on (portal caps stay as they are)
         db.put_setting("daily_targets", [12, 45, 90, 150]); apply_overrides()

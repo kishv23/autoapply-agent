@@ -53,6 +53,8 @@ def test_every_page_renders_without_errors(seeded):
         # key actions
         where["r"] = "actions"
         pg.goto(seeded + "/#/jobs"); pg.wait_for_timeout(1200)
+        assert pg.locator(".un-now").count() == 1                # Up next opens first: now applying + the line
+        pg.locator('[data-view="matched"]').click(); pg.wait_for_timeout(1200)
         assert pg.locator(".job").count() >= 2
         pg.locator("[data-jdone]").first.click(); pg.wait_for_timeout(1200)
         pg.locator("[data-open]").first.click(); pg.wait_for_timeout(800)
