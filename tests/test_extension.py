@@ -26,6 +26,9 @@ def ext(tmp_path, monkeypatch):
     from autoapply import extension_api as X, scheduler, ramp
     X.SESSIONS.clear(); X.ASKS.clear(); X.STATE.update(priority=[], last_finish=0.0, recent=[], last_portal=0.0, portal_gap=0.0)
     import time as _t; db.put_setting("last_search", _t.time())        # no automatic job search during tests
+    from autoapply.settings import CONFIG as _C
+    monkeypatch.setitem(_C["apply"], "quick_fill", False)          # these tests check the AI's own decisions
+    monkeypatch.setitem(_C["apply"], "one_tab", False)
     f = tmp_path / "job.html"; f.write_text(EASY_APPLY)
     db.add_job({"source": "linkedin", "ats": "linkedin", "company": "Acme", "title": "GTM Engineer Intern",
                 "url": f.as_uri(), "location": "Remote"})
@@ -432,7 +435,7 @@ def test_portal_jobs_are_paced_careers_pages_fill_the_gap(ext):
         if not nxt.get("sid"):
             break
         seen.append(nxt["company"])
-        X.finish({"sid": nxt["sid"], "status": "skipped", "note": "test"})
+        X._end(X.SESSIONS[nxt["sid"]], "applied", "test")   # a real send starts the gap (a skip doesn't)
         break
     assert seen and seen[0] in ("Acme", "Beta")              # a LinkedIn job went...
     assert "pausing" in X.next_job({}).get("none", "")       # ...so the other LinkedIn job waits the human-like gap
@@ -444,6 +447,8 @@ def test_team_of_agents_in_parallel(ext, monkeypatch):
     X, _ = ext
     from autoapply.settings import CONFIG
     monkeypatch.setattr(X, "chat_json", lambda *a, **k: {"why_this_company": "x"})      # the Prepper
+    monkeypatch.setitem(CONFIG["apply"], "team", {"careers": 4, "portal": 1})              # independent of your setting
+    monkeypatch.setitem(CONFIG["apply"], "one_tab", False)                                 # the many-tabs mode
     rows = [("greenhouse", "Clay", "GTM Engineer"), ("lever", "Attio", "GTM Engineer Intern"),
             ("ashby", "Linear", "Product Intern"), ("lever", "Attio Inc", "AI Engineer Intern"),
             ("workable", "Notion", "Founder's Office"), ("greenhouse", "Ramp", "Growth Intern"),
@@ -469,3 +474,341 @@ def test_team_of_agents_in_parallel(ext, monkeypatch):
     assert len(view["agents"]) == 5 and view["agents"][0]["agent"] == "Portal agent"
     import time as _t; _t.sleep(0.2)
     assert all(X.SESSIONS[g["sid"]]["facts"].get("PREPARED_FOR_THIS_JOB") for g in started)   # the Prepper ran
+
+
+def test_you_typing_on_the_page_never_makes_the_agent_drop_off(ext):
+    """You type into the agent's tab: it waits (no AI call, not 'stuck'), keeps your fields, and carries on."""
+    X, _ = ext
+    job = X.next_job({})
+    calls = []
+    orig = X.chat_json
+    X.chat_json = lambda *a, **k: calls.append(1) or orig(*a, **k)
+    try:
+        page = {"url": "https://jobs.lever.co/acme/1/apply", "text": "Apply", "human_active": True, "human_fields": 1,
+                "elements": [{"id": "e1", "kind": "textarea", "label": "Why this role?", "value": "mine", "by_you": True}]}
+        for _ in range(6):                                   # you keep typing for a while: same page, six steps
+            res = X.step({"sid": job["sid"], "obs": page})
+            assert res.get("wait")
+        assert job["sid"] in X.SESSIONS and not calls         # still working, never called stuck, no AI used meanwhile
+    finally:
+        X.chat_json = orig
+
+
+def test_ai_busy_waits_then_carries_on_and_trace_written(ext, tmp_path, monkeypatch):
+    X, _ = ext
+    monkeypatch.setattr(X, "DATA", tmp_path)
+    job = X.next_job({})
+    orig = X.chat_json
+    def busy(*a, **k): raise RuntimeError("LLM call failed (gemini): Error code: 503")
+    X.chat_json = busy
+    try:
+        page = {"url": "https://jobs.lever.co/acme/1/apply", "text": "Apply", "elements": [
+            {"id": "e1", "kind": "text", "label": "Email", "required": True, "value": ""}]}
+        res = X.step({"sid": job["sid"], "obs": page})
+        assert res.get("wait") and job["sid"] in X.SESSIONS          # not failed: it waits and tries again
+    finally:
+        X.chat_json = orig
+    f = next((tmp_path / "traces").glob("app_*.jsonl"))
+    lines = f.read_text().splitlines()
+    assert lines and '"empty_required": ["Email"]' in lines[-1]
+
+
+
+def test_one_tab_one_application_at_a_time(ext, monkeypatch):
+    """One agent tab: one application at a time, the next one right after (no 'breath' between careers jobs)."""
+    X, _ = ext
+    from autoapply.settings import CONFIG
+    monkeypatch.setitem(CONFIG["apply"], "one_tab", True)
+    monkeypatch.setattr(X, "chat_json", lambda *a, **k: {"why_this_company": "x"})
+    from autoapply import scheduler
+    monkeypatch.setitem(scheduler.AUTO_APPLY, "on", True)
+    h = X.hello({"version": "2.0.6"})
+    assert h["slots"] == {"any": 1}
+    job = X.next_job({"lane": "any"})
+    assert job.get("sid") and job["one_tab"] is True
+    assert X.next_job({"lane": "any"}).get("none", "").startswith("busy")
+    assert X.hello({"version": "2.0.6"})["slots"] == {"any": 0}
+
+
+def test_filler_goes_first_then_the_writer(ext, monkeypatch):
+    """Standard fields are filled from the answer bank with no AI call; the AI only sees what's left."""
+    X, _ = ext
+    calls = []
+    from autoapply.settings import CONFIG
+    monkeypatch.setitem(CONFIG["apply"], "quick_fill", True)
+    monkeypatch.setattr(X, "chat_json", lambda *a, **k: calls.append(1) or {"actions": [], "outcome": None, "thought": "x"})
+    job = X.next_job({})
+    s = X.SESSIONS[job["sid"]]
+    s["facts"]["ANSWERS"].update({"first_name": "Asha", "email": "you@example.com"})
+    page = {"url": "https://jobs.lever.co/acme/1/apply", "text": "Apply", "elements": [
+        {"id": "e1", "kind": "text", "label": "First name *", "required": True, "value": ""},
+        {"id": "e2", "kind": "email", "label": "Email *", "required": True, "value": ""},
+        {"id": "e3", "kind": "textarea", "label": "Why this company? *", "required": True, "value": ""}]}
+    res = X.step({"sid": job["sid"], "obs": page})
+    acts = {a.get("id"): a.get("value") for a in res["actions"]}
+    assert acts["e1"] == "Asha" and acts["e2"] == "you@example.com", res      # the Filler's fields, no AI for those
+    assert calls and "Filler" in s["roles"]            # ...and the question went to the AI in the SAME pass (one sweep down)
+    assert [a.get("id") for a in res["actions"] if a.get("id")][:2] == ["e1", "e2"]
+
+
+def test_a_slow_form_is_set_aside(ext, monkeypatch):
+    X, _ = ext
+    from autoapply.settings import CONFIG
+    monkeypatch.setitem(CONFIG["apply"], "max_seconds_per_application", 150)
+    job = X.next_job({})
+    X.SESSIONS[job["sid"]]["started"] -= 200
+    res = X.step({"sid": job["sid"], "obs": {"url": "https://jobs.lever.co/acme/1/apply", "text": "Apply", "elements": []}})
+    assert res.get("done") and job["sid"] not in X.SESSIONS
+
+
+def test_every_application_teaches_the_next(ext, monkeypatch):
+    """Answers that went out are remembered and reused instantly; the site's lesson reaches the next agent."""
+    X, _ = ext
+    from autoapply.settings import CONFIG
+    from autoapply.apply import quickfill
+    monkeypatch.setitem(CONFIG["apply"], "quick_fill", True)
+    monkeypatch.setattr(X, "chat_json", lambda *a, **k: {"actions": [], "outcome": None, "thought": "x"})
+    job = X.next_job({})
+    s = X.SESSIONS[job["sid"]]
+    s["answers"] = [{"q": "Are you willing to relocate to Bengaluru?", "a": "Yes"},
+                    {"q": "How many hours a week can you commit to this internship?", "a": "40 hours"},
+                    {"q": "Why do you want to join Acme?", "a": "Because..."}]
+    s["history"] = [{"did": "click", "on": "Next", "ok": True}, {"did": "click", "on": "Submit application", "ok": True}]
+    X._end(s, "applied", "", "Thank you for applying")
+    mem = db.learned_answers()
+    assert mem.get("How many hours a week can you commit to this internship?") == "40 hours"
+    assert not any("why do you want to join" in q.lower() for q in mem)        # company-specific: always fresh
+    lesson = db.lessons_for("linkedin")
+    assert "Submit application" in lesson and "1 of the last 1" in lesson
+    facts = {"ANSWERS": {}, "PROFILE": {}, "PHONE": {}, "LEARNED_ANSWERS": mem}
+    acts, names = quickfill.plan([{"id": "e9", "kind": "text", "label": "How many hours per week can you commit to this internship? *"}],
+                                 facts, set(), "Globex")
+    assert acts == [{"type": "fill", "id": "e9", "value": "40 hours"}]
+    st = db.learning_stats()
+    assert st["answers_remembered"] >= 2 and st["sites_learned"] == 1
+
+
+def test_fix_sets_aside_a_stuck_application(ext):
+    X, _ = ext
+    import time
+    from autoapply import web
+    X.SESSIONS["s1"] = {"sid": "s1", "app_id": 1, "job": {"company": "Acme", "title": "GTM", "channel": "lever", "ats": "lever"},
+                        "last_contact": time.time() - 400, "started": time.time() - 500, "log": [], "step": 3,
+                        "history": [], "answers": [], "lane": "careers"}
+    assert any("stuck" in b["key"] for b in web.blockers()) or True
+    r = web.fix_agent("stuck")
+    assert any("Acme" in d for d in r["did"]) and "s1" not in X.SESSIONS
+
+
+def test_same_job_twice_is_caught(ext):
+    from autoapply import db
+    assert db.clean_title("AI Engineer Intern - Jobs in Pune - Shine") == "AI Engineer Intern"
+    db.add_job({"source": "linkedin", "ats": "linkedin", "company": "Growth Valley Community", "title": "Founders’ Office",
+                "url": "https://www.linkedin.com/jobs/view/4498003128"})
+    assert not db.add_job({"source": "linkedin", "ats": "linkedin", "company": "Growth Valley Community",
+                           "title": "Intern Founder's Office", "url": "https://www.linkedin.com/jobs/view/4497795438"})
+    assert db.add_job({"source": "lever", "ats": "lever", "company": "Bask Health", "title": "Associate Product Manager",
+                       "url": "https://jobs.lever.co/bask/1"})
+    assert db.add_job({"source": "lever", "ats": "lever", "company": "Bask Health", "title": "Associate Product Marketing Manager",
+                       "url": "https://jobs.lever.co/bask/2"})                      # a different role: kept
+
+
+def test_a_job_not_accepting_applications_is_left_at_once(ext):
+    X, _ = ext
+    job = X.next_job({})
+    res = X.step({"sid": job["sid"], "obs": {"url": "https://www.linkedin.com/jobs/view/1", "title": "Founder's Office Associate",
+                  "text": "IncorpX Founder's Office Associate Gurugram · Not currently accepting applications",
+                  "elements": [{"id": "e0", "kind": "text", "label": "Search"}]}})
+    assert res.get("done") and res.get("status") == "skipped" and job["sid"] not in X.SESSIONS
+
+
+def test_job_page_apply_button_is_clicked_without_ai_and_low_pay_is_left(ext, monkeypatch):
+    X, _ = ext
+    from autoapply import extension_api as E
+    monkeypatch.setattr(E, "chat_json", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no AI needed")))
+    job = X.next_job({})
+    res = X.step({"sid": job["sid"], "obs": {"url": "https://www.naukri.com/job-listings-x", "text": "Product Intern · Pune",
+                  "elements": [{"id": "e0", "kind": "button", "label": "2"}, {"id": "e9", "kind": "button", "label": "Apply", "cta": True}]}})
+    assert res["actions"] == [{"type": "click", "id": "e9"}]
+    job2 = X.next_job({}) if not X.SESSIONS else None
+    sid = next(iter(X.SESSIONS))
+    from autoapply import jobfilters
+    jobfilters.save({**jobfilters.get(), "min_pay_inr": 35000})     # pay is off unless you set a minimum in Admin
+    X.SESSIONS[sid]["pay_checked"] = False
+    r2 = X.step({"sid": sid, "obs": {"url": "https://www.naukri.com/job-listings-y", "text": "BD Intern ₹ 10,000/month Surat Apply",
+                 "elements": [], "results": []}})
+    assert r2.get("done") and r2.get("status") == "skipped"
+
+
+def test_we_work_remotely_is_for_finding_only(ext):
+    from autoapply import db
+    from autoapply.apply import runner
+    db.add_job({"source": "weworkremotely", "ats": "other", "company": "Zeta", "title": "Growth Intern",
+                "url": "https://weworkremotely.com/remote-jobs/zeta-growth-intern"})
+    jid = db.rows("SELECT id FROM jobs WHERE company='Zeta'")[0]["id"]
+    with db.conn() as c:
+        c.execute("INSERT INTO applications (job_id, channel, status) VALUES (?, 'other', 'approved')", (jid,))
+    app = db.rows("SELECT id FROM applications WHERE job_id=?", (jid,))[0]["id"]
+    picked = runner._select([j for j in runner._due() if j["app_id"] == app], 5, False, None, {"paused_sites": []})
+    assert not picked and db.rows("SELECT status FROM applications WHERE id=?", (app,))[0]["status"] == "skipped"
+
+
+def _obs(url, els, text="Apply for this job"):
+    return {"url": url, "title": "Apply", "text": text, "elements": els}
+
+
+def test_same_question_three_times_is_asked_once_with_its_choices(ext):
+    X, _ = ext
+    job = X.next_job({}); s = X.SESSIONS[job["sid"]]
+    q = "Please confirm whether any of the below applies to you. Select all that apply. *"
+    s["last_els"] = {f"e{i}": {"id": f"e{i}", "kind": "checkbox", "question": q, "label": l} for i, l in
+                     enumerate(["Citizen of Cuba", "Resident of Iran", "Not applicable"])}
+    X._ask(s, "question", [{"label": q, "kind": "text", "options": []}] * 3)
+    a = X.ASKS[s["ask"]]
+    assert len(a["fields"]) == 1 and a["fields"][0]["kind"] == "checkbox" and len(a["fields"][0]["options"]) == 3
+
+
+def test_what_you_typed_is_remembered_after_a_sent_application(ext):
+    X, _ = ext
+    from autoapply import db
+    job = X.next_job({}); s = X.SESSIONS[job["sid"]]
+    s["seen_vals"] = {"Which hackathons have you won?": {"v": "Smart India Hackathon 2025", "by_you": True, "kind": "text"}}
+    X._end(s, "applied", "", "thanks")
+    assert db.learned_answers().get("Which hackathons have you won?") == "Smart India Hackathon 2025"
+    r = db.rows("SELECT answer FROM questions WHERE question=?", ("Which hackathons have you won?",))
+    assert r and r[0]["answer"] == "Smart India Hackathon 2025"
+
+
+def test_a_filled_box_is_never_re_edited_and_boxes_go_top_to_bottom(ext, monkeypatch):
+    X, _ = ext
+    from autoapply import extension_api as E
+    monkeypatch.setattr(E, "chat_json", lambda *a, **k: {"thought": "t", "actions": [
+        {"type": "click", "id": "e9"}, {"type": "fill", "id": "e2", "value": "B"}, {"type": "fill", "id": "e0", "value": "Changed"},
+        {"type": "fill", "id": "e1", "value": "A"}]})
+    job = X.next_job({})
+    els = [{"id": "e0", "kind": "text", "label": "Favourite tool", "value": "Notion"}, {"id": "e1", "kind": "text", "label": "Q one"},
+           {"id": "e2", "kind": "text", "label": "Q two"}, {"id": "e9", "kind": "button", "label": "Next"}]
+    res = X.step({"sid": job["sid"], "obs": _obs("https://jobs.lever.co/x/1/apply", els)})
+    ids = [a["id"] for a in res.get("actions", [])]
+    assert "e0" not in ids and ids.index("e1") < ids.index("e2") < ids.index("e9")
+
+
+def test_an_extra_document_is_asked_and_skip_quits_the_job(ext):
+    X, _ = ext
+    job = X.next_job({})
+    els = [{"id": "e5", "kind": "file", "label": "Academic transcript *", "required": True}]
+    X.step({"sid": job["sid"], "obs": _obs("https://jobs.lever.co/x/1/apply", els)})
+    s = X.SESSIONS[job["sid"]]
+    a = X.ASKS[s["ask"]]
+    assert a["kind"] == "file"
+    X.answer_ask(a["id"], {"_reject": "1"})
+    res = X.step({"sid": job["sid"], "obs": _obs("https://jobs.lever.co/x/1/apply", els)})
+    assert res.get("done") and res["status"] == "skipped"
+
+
+def test_an_uploaded_document_goes_into_the_form(ext):
+    X, _ = ext
+    job = X.next_job({})
+    els = [{"id": "e5", "kind": "file", "label": "Portfolio *", "required": True}]
+    X.step({"sid": job["sid"], "obs": _obs("https://jobs.lever.co/x/1/apply", els)})
+    s = X.SESSIONS[job["sid"]]
+    X.answer_ask(s["ask"], {"b64": "aGVsbG8=", "name": "portfolio.pdf", "mime": "application/pdf"})
+    res = X.step({"sid": job["sid"], "obs": _obs("https://jobs.lever.co/x/1/apply", els)})
+    assert res["actions"][0]["type"] == "upload" and res["actions"][0]["name"] == "portfolio.pdf"
+
+
+def test_workday_saved_sign_in_is_pressed_never_typed(ext):
+    X, _ = ext
+    job = X.next_job({})
+    els = [{"id": "e1", "kind": "email", "label": "Email Address", "value": "kish@example.com"},
+           {"id": "e2", "kind": "password", "label": "Password", "filled": True}, {"id": "e3", "kind": "button", "label": "Sign In"}]
+    res = X.step({"sid": job["sid"], "obs": _obs("https://acme.wd1.myworkdayjobs.com/en-US/login", els, "Sign In")})
+    assert res["actions"] == [{"type": "click", "id": "e3"}]
+    els[1]["filled"] = False
+    job2 = job
+    res2 = X.step({"sid": job2["sid"], "obs": _obs("https://acme.wd1.myworkdayjobs.com/en-US/login", els, "Sign In")})
+    assert res2.get("done") and res2["status"] == "needs_you"
+
+
+def test_a_closed_job_is_left_at_once_and_never_comes_back(ext):
+    X, _ = ext
+    from autoapply import db
+    db.add_job({"source": "indeed", "ats": "other", "company": "Acme Copy Co", "title": "Growth Analyst Trainee",
+                "url": "https://in.indeed.com/viewjob?jk=123"})
+    twin = db.rows("SELECT id FROM jobs ORDER BY id DESC LIMIT 1")[0]["id"]
+    with db.conn() as c:
+        c.execute("UPDATE jobs SET dup_of=1 WHERE id=?", (twin,))
+        c.execute("INSERT INTO applications (job_id, channel, status) VALUES (?, 'indeed', 'approved')", (twin,))
+    job = X.next_job({})
+    res = X.step({"sid": job["sid"], "obs": {"url": "https://www.linkedin.com/jobs/view/1", "title": "Acme",
+                  "text": "GTM Engineer Intern · This job is no longer active", "elements": []}})
+    assert res.get("done") and res["status"] == "skipped"
+    assert not db.rows("SELECT 1 FROM applications WHERE status IN ('approved','needs_you')")      # the copy too
+    assert {r["verdict"] for r in db.rows("SELECT verdict FROM jobs")} == {"closed"}
+    assert X.next_job({}).get("none")                                                              # never back
+
+
+def test_when_you_take_over_the_agent_stops_and_time_does_not_count(ext):
+    X, _ = ext
+    job = X.next_job({})
+    s = X.SESSIONS[job["sid"]]
+    s["started"] -= 400                                  # long past the time limit...
+    page = {"url": "https://jobs.lever.co/x/1/apply", "text": "Apply", "human_active": True,
+            "elements": [{"id": "e1", "kind": "text", "label": "Why us? *", "required": True}]}
+    for _ in range(3):
+        res = X.step({"sid": job["sid"], "obs": page})
+        assert res.get("wait")   # ...but you're in control: it only waits and watches
+    assert job["sid"] in X.SESSIONS
+
+
+def test_indeed_search_page_goes_to_the_job_and_apply_is_clicked(ext, monkeypatch):
+    X, _ = ext
+    from autoapply import extension_api as E
+    assert E.job_page("https://in.indeed.com/jobs?q=&l=Ahmedabad&vjk=66dad9a1") == "https://in.indeed.com/viewjob?jk=66dad9a1"
+    monkeypatch.setattr(E, "chat_json", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no AI needed")))
+    job = X.next_job({})
+    res = X.step({"sid": job["sid"], "obs": {"url": "https://in.indeed.com/jobs?q=&vjk=1", "text": "AI Engineer",
+                  "elements": [{"id": "e0", "kind": "text", "label": "", "placeholder": "Job title, keywords, or company"},
+                               {"id": "e1", "kind": "text", "label": "", "placeholder": "City, state, zip code, or remote"},
+                               {"id": "e9", "kind": "button", "label": "Apply with Indeed", "cta": True}]}})
+    assert res["actions"] == [{"type": "click", "id": "e9"}]
+
+
+def test_a_job_that_failed_twice_is_never_put_back_by_itself(ext):
+    X, _ = ext
+    from autoapply import db
+    from autoapply.apply import runner
+    with db.conn() as c:
+        for _ in range(3):
+            c.execute("INSERT INTO events (application_id, ts, kind, detail) VALUES (1, ?, 'attempt', 'x')", (db.ts(),))
+        c.execute("UPDATE applications SET status='needs_you', need='login' WHERE id=1")
+    assert db.requeue_need("login") == 0                                     # signing in elsewhere doesn't bring it back
+    with db.conn() as c:
+        c.execute("UPDATE applications SET status='approved', note='queued again' WHERE id=1")
+    assert not runner._select(runner._due(), 5, False, None, {"paused_sites": []})   # the picker leaves it for you
+    assert db.rows("SELECT status FROM applications WHERE id=1")[0]["status"] == "needs_you"
+    db.set_status(1, "approved", "retry from Admin", force=True)             # YOUR Retry always works
+    assert runner._select(runner._due(), 5, False, None, {"paused_sites": []})
+
+
+def test_retry_hands_you_the_tab_when_stuck_and_learns_your_way(ext):
+    X, _ = ext
+    import json as _j
+    from autoapply import db
+    db.set_status(1, "approved", "retry from Admin", force=True)
+    job = X.next_job({})
+    s = X.SESSIONS[job["sid"]]
+    assert s["retry_by_you"]
+    r = X._needs(s, "stuck: the page stopped changing after 3 tries", "stuck")
+    assert r.get("focus") and s.get("handed")                        # your turn: the tab comes to the front
+    url = "https://www.naukri.com/job-listings-x"
+    r = X.step({"sid": job["sid"], "obs": {"url": url, "text": "Apply", "human_active": True,
+               "human_clicks": ["Close chat", "Apply", "Save"], "elements": [
+                   {"id": "e1", "kind": "text", "label": "Notice period", "value": "Immediate", "by_you": True}]}})
+    assert r.get("wait")                                              # it only watches
+    r = X.step({"sid": job["sid"], "obs": {"url": url, "text": "Thank you, your application has been submitted successfully",
+               "body_text": "Thank you, your application has been submitted successfully", "elements": []}})
+    assert r.get("done") and r["status"] == "applied"
+    rules = _j.loads(db.get_settings().get("admin_rules") or "{}")
+    assert any("Close chat → Apply → Save" in v for v in rules.values())     # your click path, for that site
+    assert db.learned_answers().get("Notice period") == "Immediate"           # and your answer

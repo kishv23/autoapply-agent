@@ -3,12 +3,16 @@
    Talks to nothing except your own engine on this computer. */
 const ENGINE = "http://localhost:8600";
 const VERSION = chrome.runtime.getManifest().version;
-let ticking = false, resumeB64 = null;
+let ticking = false, tickingSince = 0, resumeB64 = null;
 const running = new Map();          // sid -> {company, title, step, lane}: the team at work, one tab each
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-async function post(path, body) {
-  const r = await fetch(ENGINE + path, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body || {})});
+async function post(path, body, timeoutMs = 45000) {
+  // never wait forever: a request lost while AutoApply restarts must not freeze the agent
+  const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), timeoutMs);
+  let r;
+  try { r = await fetch(ENGINE + path, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body || {}), signal: ctl.signal}); }
+  finally { clearTimeout(t); }
   if (!r.ok) throw new Error(`${path}: ${r.status}`);
   return r.json();
 }
@@ -40,16 +44,36 @@ async function resume() {
   return (resumeB64 = btoa(s));
 }
 
+// one agent tab: every application opens in it, one after another (the five agents work on that one application)
+let agentTab = null;
+async function getAgentTab() {
+  if (agentTab === null) agentTab = ((await chrome.storage.session.get("aa_agent_tab").catch(() => ({}))) || {}).aa_agent_tab || null;
+  const t = agentTab ? await chrome.tabs.get(agentTab).catch(() => null) : null;
+  return t;
+}
+function setAgentTab(id) { agentTab = id; chrome.storage.session.set({aa_agent_tab: id}).catch(() => {}); }
+// wait until the page has stopped changing (instead of a fixed pause): faster on quick pages, patient on slow ones
+async function settle(tabId, maxMs) {
+  const r = await send(tabId, {cmd: "settle", max: maxMs}).catch(() => null);
+  if (!r) await sleep(600);
+}
+
 async function runApplication(job, resumeTabId = null) {
   if (running.has(job.sid)) return;
   const current = {company: job.company, title: job.title, step: 0, lane: job.lane};
   running.set(job.sid, current);
   let tabId = resumeTabId;
+  if (!tabId && job.one_tab) {
+    const t = await getAgentTab();
+    if (t) { await chrome.tabs.update(t.id, {url: job.url, autoDiscardable: false}); tabId = t.id; }
+  }
   if (!tabId) {
     const win = await chrome.windows.getLastFocused({windowTypes: ["normal"]}).catch(() => null);
     const tab = await chrome.tabs.create({url: job.url, active: false, ...(win ? {windowId: win.id} : {})});   // background tab: never steals your screen
+    chrome.tabs.update(tab.id, {autoDiscardable: false}).catch(() => {});      // Edge must never put the agent's tab to sleep
     tabId = tab.id;
   }
+  if (job.one_tab) setAgentTab(tabId);
   const remember = async id => {
     const r = ((await chrome.storage.session.get("aa_runs")) || {}).aa_runs || {};
     r[job.sid] = id; await chrome.storage.session.set({aa_runs: r}).catch(() => {});
@@ -63,8 +87,12 @@ async function runApplication(job, resumeTabId = null) {
   try {
     for (let step = 1; step <= (job.max_steps || 30); step++) {
       current.step = step;
-      await waitComplete(tabId); await sleep(step === 1 ? 1500 + Math.random() * 700 : 700 + Math.random() * 500);
-      if (child) { tabId = child; child = null; remember(tabId); await waitComplete(tabId); await sleep(1500); }   // "Apply" opened a new tab
+      await waitComplete(tabId); await settle(tabId, step === 1 ? 2500 : 1500);
+      if (child) {                                         // "Apply" opened a new tab: work there (one tab: close the old one)
+        const old = tabId; tabId = child; child = null; remember(tabId);
+        if (job.one_tab) { setAgentTab(tabId); chrome.tabs.remove(old).catch(() => {}); }
+        await waitComplete(tabId); await settle(tabId, 2500);
+      }
       const tabNow = await chrome.tabs.get(tabId).catch(() => null);
       if (!tabNow) { await finish("needs_you", "the application tab was closed"); return; }
       const r = await send(tabId, {cmd: "observe"});
@@ -86,7 +114,11 @@ async function runApplication(job, resumeTabId = null) {
           message: `Solve the check on ${job.company}'s page. The agent continues by itself.`});
       }
       if (res.done) {
-        if (res.close_tab) setTimeout(() => chrome.tabs.remove(tabId).catch(() => {}), 2500);
+        if (job.one_tab && !res.park) {
+          // one tab: it simply goes on to the next job (nothing to close); if no job comes, it rests on a blank page
+          setTimeout(async () => { if (![...running.keys()].length) await chrome.tabs.update(tabId, {url: "about:blank"}).catch(() => {}); }, 4000);
+        } else if (res.close_tab) setTimeout(() => chrome.tabs.remove(tabId).catch(() => {}), 2500);
+        if (res.park && job.one_tab) setAgentTab(null);   // this tab now waits for you (CAPTCHA); the next job gets a fresh tab
         if (res.park) {        // only the CAPTCHA is left: keep the tab, watch it for the confirmation after you submit
           await park(tabId, res.park);
           chrome.notifications.create(`park-${tabId}`, {type: "basic", iconUrl: "icon.png", priority: 2,
@@ -112,7 +144,7 @@ async function runApplication(job, resumeTabId = null) {
     const r = ((await chrome.storage.session.get("aa_runs").catch(() => ({}))) || {}).aa_runs || {};
     delete r[job.sid]; chrome.storage.session.set({aa_runs: r}).catch(() => {});
     running.delete(job.sid);
-    setTimeout(tick, 1500);                       // fill this agent's slot with the next job straight away
+    setTimeout(tick, job.one_tab ? 300 : 1500);   // the next job straight away
   }
 }
 
@@ -173,10 +205,10 @@ chrome.notifications.onClicked.addListener(nid => {
 
 async function tick() {
   for (const id of Object.keys(await parkedTabs())) checkParked(id);      // (single-page sites: no reload after Submit)
-  if (ticking) return;
-  ticking = true;
+  if (ticking && Date.now() - tickingSince < 90000) return;               // a check stuck > 90 s is abandoned, not waited on
+  ticking = true; tickingSince = Date.now();
   try {
-    const h = await post("/api/ext/hello", {version: VERSION});
+    const h = await post("/api/ext/hello", {version: VERSION}, 20000);
     if (h && h.resume_changed) resumeB64 = null;
     if (h && "cursor" in h) showCursor = h.cursor !== false;
     if (h && h.focus_app) {                              // "Open the tab" in the dashboard
@@ -193,7 +225,8 @@ async function tick() {
     if (!h || !h.work) return;
     for (const [lane, free] of Object.entries(h.slots || {careers: 1})) {   // start an agent for every free slot
       for (let i = 0; i < free; i++) {
-        const job = await post("/api/ext/next", {lane});
+        const job = await post("/api/ext/next", {lane}, 20000);
+        if (job && job.retry_in) setTimeout(tick, job.retry_in * 1000 + 300);   // the portal pause ends: start that second
         if (!job || !job.sid) break;
         runApplication({...job, lane});
         await sleep(1200);
@@ -203,8 +236,25 @@ async function tick() {
   finally { ticking = false; }
 }
 
+// Doorbell: one request stays open to AutoApply; pressing "Apply to today's jobs" answers it and the first job starts
+// in about a second. The 30-second check below stays as the safety net.
+let listening = false;
+async function doorbell() {
+  if (listening) return;
+  listening = true;
+  try {
+    for (;;) {
+      try {
+        const r = await post("/api/ext/wait", {}, 35000);
+        if (r && r.rang) tick();
+      } catch (e) { await sleep(5000); }          // AutoApply not running: try again shortly
+    }
+  } finally { listening = false; }
+}
+doorbell();
+
 chrome.alarms.create("autoapply-tick", {periodInMinutes: 0.5});
-chrome.alarms.onAlarm.addListener(a => { if (a.name === "autoapply-tick") tick(); });
+chrome.alarms.onAlarm.addListener(a => { if (a.name === "autoapply-tick") { doorbell(); tick(); } });
 chrome.runtime.onStartup.addListener(tick);
 chrome.runtime.onInstalled.addListener(tick);
 chrome.runtime.onMessage.addListener((msg, _s, reply) => {
