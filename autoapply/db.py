@@ -164,6 +164,14 @@ def backup(keep: int = 7) -> str:
 def repair():
     """Run at portal start: clear leftovers from crashes / older versions."""
     _repair()
+    # older versions paused a whole careers system (all of Greenhouse) after two companies' forms failed: lift those
+    shared = ("greenhouse", "lever", "ashby", "workable", "smartrecruiters", "recruitee", "keka", "darwinbox", "zohorecruit",
+              "freshteam", "workday", "icims", "jobvite", "bamboohr", "jazzhr", "teamtailor", "personio", "breezy")
+    with conn() as c:
+        c.execute(f"UPDATE site_state SET paused_until=NULL, fail_streak=0 WHERE site IN ({','.join('?' * len(shared))})", shared)
+        c.execute("""UPDATE applications SET note='' WHERE status='approved' AND note LIKE '%is paused today%'
+                     AND (note LIKE 'greenhouse %' OR note LIKE 'lever %' OR note LIKE 'ashby %' OR note LIKE 'jobs.smartrecruiters.com %'
+                          OR note LIKE 'apply.workable.com %')""")
     from .discovery.career_pages import split_listing
     for r in rows("SELECT id, title, location, description FROM jobs WHERE source='career_page' AND title LIKE '% ago %'"):
         p = split_listing(r["title"])
@@ -326,16 +334,96 @@ def title_sig(title: str) -> str:
     return " ".join(sorted(set(toks)))
 
 
+_SITE_TAIL = re.compile(r"\s*[-|–—]\s*(jobs? in [a-z .,]+|shine(\.com)?|naukri(\.com)?|indeed|glassdoor|linkedin|foundit|"
+                        r"iimjobs|hirist|instahyre|apna|timesjobs)\s*$", re.I)
+_LEVEL = {"intern", "internship", "trainee", "junior", "jr", "associate", "fresher", "entry", "level", "graduate"}
+
+
+def clean_title(title: str) -> str:
+    """'AI Engineer Intern - Jobs in Pune - Shine' -> 'AI Engineer Intern' (site names are not part of the role)."""
+    t = re.sub(r"\s+jobs? in [^-|–—]+$", "", (title or "").strip(), flags=re.I)     # "... Job in MaanavaN"
+    for _ in range(3):
+        t2 = _SITE_TAIL.sub("", t).strip()
+        if t2 == t:
+            break
+        t = t2
+    return t or (title or "").strip()
+
+
+def canon_url(url: str) -> str:
+    """The same posting's link written two ways -> one form (no tracking bits, no trailing slash, any host case)."""
+    u = (url or "").strip().lower()
+    if not u:
+        return ""
+    u = re.sub(r"^https?://(www\.|m\.)?", "", u)
+    u = re.sub(r"[?#].*$", "", u).rstrip("/")
+    u = re.sub(r"^glassdoor\.[a-z.]+/", "glassdoor/", u)
+    return u
+
+
+def _sig_close(a: str, b: str) -> bool:
+    """Two titles at ONE company that are the same role: same words, or one's words inside the other's once level words
+    (intern, junior...) are set aside — 'Intern Founder's Office' = 'Founders' Office'."""
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    A, B = set(a.split()) - _LEVEL, set(b.split()) - _LEVEL
+    return len(A) >= 2 and A == B                      # only the level word differs ("Intern Founder's Office" = "Founders' Office")
+
+
 def find_duplicate(company: str, title: str, url: str = "", exclude: int | None = None):
-    """The job already saved that is this same opening (any site), or None."""
-    sig = title_sig(title)
+    """The job already saved that is this same opening (any site), or None: same link, or same company + same role."""
+    sig = title_sig(clean_title(title))
+    cu = canon_url(url)
+    if cu and re.search(r"\d{5,}|[0-9a-f]{8}-[0-9a-f]{4}|jv_|/jobs?/[^/]+/[^/]+", cu):   # a link to ONE posting (has its id)
+        for r in rows("SELECT id, url, apply_url, title_sig FROM jobs WHERE dup_of IS NULL AND (url LIKE ? OR apply_url LIKE ?)",
+                      (f"%{cu.split('/')[-1]}%", f"%{cu.split('/')[-1]}%")):
+            words = set((r["title_sig"] or "").split()) & set(sig.split())
+            if r["id"] != exclude and cu in (canon_url(r["url"]), canon_url(r["apply_url"])) and len(words) >= 2:
+                return r["id"]
     if not sig:
         return None
     keys = company_keys(company, url)
-    for r in rows("SELECT id, company, url, apply_url FROM jobs WHERE title_sig=? AND dup_of IS NULL", (sig,)):
-        if r["id"] != exclude and same_company(keys, company_keys(r["company"], r["apply_url"] or r["url"])):
+    for r in rows("SELECT id, company, url, apply_url, title_sig FROM jobs WHERE dup_of IS NULL"):
+        if r["id"] != exclude and _sig_close(sig, r["title_sig"] or "") and \
+                same_company(keys, company_keys(r["company"], r["apply_url"] or r["url"])):
             return r["id"]
     return None
+
+
+def dedupe_existing() -> int:
+    """One pass over saved jobs: the same opening saved twice is folded into the first one; a copy still waiting to be
+    sent is taken out of the line (the original keeps going, or was already sent)."""
+    n = 0
+    for j in rows("SELECT id, company, title, url, apply_url FROM jobs WHERE dup_of IS NULL ORDER BY id"):
+        t = clean_title(j["title"])
+        if t != j["title"]:
+            with conn() as c:
+                c.execute("UPDATE jobs SET title=?, title_sig=? WHERE id=?", (t, title_sig(t), j["id"]))
+        first = find_duplicate(j["company"], t, j["apply_url"] or j["url"] or "", exclude=j["id"])
+        if first:
+            from .settings import find_only
+            orig = (rows("SELECT * FROM jobs WHERE id=?", (first,)) or [None])[0]
+            if orig and find_only(orig) and not find_only(j):         # keep the copy that isn't on We Work Remotely
+                with conn() as c:
+                    c.execute("UPDATE jobs SET dup_of=? WHERE id=?", (j["id"], first))
+                for a in rows("SELECT id FROM applications WHERE job_id=? AND status IN ('approved','awaiting_approval')", (first,)):
+                    set_status(a["id"], "skipped", f"same job as #{j['id']} on another site (applied from there)", force=True)
+                n += 1
+                continue
+        if first and first < j["id"]:
+            with conn() as c:
+                c.execute("UPDATE jobs SET dup_of=? WHERE id=?", (first, j["id"]))
+            for a in rows("SELECT id FROM applications WHERE job_id=? AND status IN ('approved','awaiting_approval','needs_you')",
+                          (j["id"],)):
+                set_status(a["id"], "skipped", f"same job as #{first} (found twice): not applied twice", force=True)
+            if rows("SELECT 1 FROM applications WHERE job_id=? AND applied_at IS NOT NULL", (j["id"],)):   # the copy went out
+                for a in rows("SELECT id FROM applications WHERE job_id=? AND applied_at IS NULL AND status IN "
+                              "('approved','awaiting_approval','needs_you')", (first,)):
+                    set_status(a["id"], "skipped", "already applied to this same job (listed twice)", force=True)
+            n += 1
+    return n
 
 
 def company_sent(company: str, url: str = "", days: int = 30, exclude_app: int | None = None) -> int:
@@ -381,10 +469,20 @@ def clean_queue() -> dict:
                 c.execute("UPDATE jobs SET company=?, title=?, location=COALESCE(NULLIF(?, ''), location) WHERE id=?",
                           (co, t or r["title"], loc, r["jid"]))
             r = {**r, "company": co}; stats["renamed"] += 1
-        from .filters import title_ok, experience_ok, min_years
-        if not title_ok(r["title"]):
-            skip(r["id"], "not going ahead: not your role or above your level", "not_your_level"); continue
+        from .jobfilters import TAG, check
+        full = (rows("SELECT * FROM jobs WHERE id=?", (r["jid"],)) or [{}])[0]
+        ok_f, why_f = check(dict(full))
+        if not ok_f:
+            skip(r["id"], TAG + why_f, "not_your_level"); continue
+        keep.append(r); continue
+        from .filters import title_ok, experience_ok, min_years, pay_ok
         desc = (rows("SELECT description FROM jobs WHERE id=?", (r["jid"],)) or [{}])[0].get("description") or ""
+        ok_pay, why_pay = pay_ok({"title": r["title"], "description": desc})
+        if not ok_pay:
+            skip(r["id"], f"not going ahead: {why_pay}", "not_your_level"); continue
+        from .filters import any_eligibility
+        if any_eligibility():
+            keep.append(r); continue
         if not experience_ok(desc, link):
             skip(r["id"], f"not going ahead: needs {min_years(desc + ' ' + link)}+ years of experience", "not_your_level"); continue
         from .filters import title_place_ok
@@ -450,6 +548,10 @@ def merge_duplicates() -> int:
 def add_job(job: dict) -> bool:
     """Insert a job; returns True if it was new. The same opening found again (another site, another spelling of
     the company, title words in another order) is not added twice."""
+    from .settings import off_site
+    if off_site(job):                                    # a site you turned off (config apply.off_sites)
+        return False
+    job = {**job, "title": clean_title(job.get("title", ""))}
     key = dedupe_key(job.get("company", ""), job.get("title", ""))
     if find_duplicate(job.get("company", ""), job.get("title", ""), job.get("apply_url") or job.get("url") or ""):
         return False
@@ -554,6 +656,50 @@ def add_question(question: str, app_id: int | None, draft: str | None = None, co
                          VALUES (?,?,?,?,?,?,?)""", (key, q[:500], app_id, ts(), (draft or None) and draft[:3000], company, ts()))
 
 
+def _lessons_table(c):
+    c.execute("""CREATE TABLE IF NOT EXISTS site_lessons (site TEXT, at TEXT, ok INTEGER, secs INTEGER, steps INTEGER,
+                 path TEXT, note TEXT)""")
+
+
+def add_lesson(site: str, ok: bool, secs: int, steps: int, path: str, note: str):
+    with conn() as c:
+        _lessons_table(c)
+        c.execute("INSERT INTO site_lessons VALUES (?,?,?,?,?,?,?)", (site, ts(), int(ok), secs, steps, path[:400], (note or "")[:300]))
+
+
+def lessons_for(site: str) -> str:
+    """What earlier applications on this site taught: how they reached Submit, how long it took, what blocked it."""
+    with conn() as c:
+        _lessons_table(c)
+        rs = c.execute("SELECT ok, secs, steps, path, note FROM site_lessons WHERE site=? ORDER BY at DESC LIMIT 8", (site,)).fetchall()
+    if not rs:
+        return ""
+    oks = [r for r in rs if r[0]]
+    out = []
+    if oks:
+        out.append(f"{len(oks)} of the last {len(rs)} applications here went through, in about "
+                   f"{int(sum(r[1] for r in oks) / len(oks))} s / {round(sum(r[2] for r in oks) / len(oks))} steps.")
+        paths = [r[3] for r in oks if r[3]]
+        if paths:
+            out.append("The way that worked: " + paths[0])
+    bad = [r[4] for r in rs if not r[0] and r[4]][:2]
+    if bad:
+        out.append("What went wrong before (avoid it): " + " | ".join(bad))
+    return " ".join(out)
+
+
+def learning_stats() -> dict:
+    with conn() as c:
+        _lessons_table(c)
+        ok = [r[0] for r in c.execute("SELECT secs FROM site_lessons WHERE ok=1 ORDER BY at DESC LIMIT 40").fetchall()]
+        sites = c.execute("SELECT COUNT(DISTINCT site) FROM site_lessons WHERE ok=1").fetchone()[0]
+        mem = c.execute("SELECT COUNT(*) FROM questions WHERE answer IS NOT NULL OR draft IS NOT NULL").fetchone()[0]
+    recent, before = ok[:10], ok[10:20]
+    return {"answers_remembered": mem, "sites_learned": sites, "sent_tracked": len(ok),
+            "avg_secs_recent": int(sum(recent) / len(recent)) if recent else None,
+            "avg_secs_before": int(sum(before) / len(before)) if before else None}
+
+
 def learned_answers() -> dict:
     """Your saved answers first; the agent's own earlier drafts too, so the same question always gets the same answer."""
     out = {r["question"]: r["answer"] for r in rows("SELECT question, answer FROM questions WHERE answer IS NOT NULL")}
@@ -563,6 +709,16 @@ def learned_answers() -> dict:
 
 
 # ---------- per-site health ----------
+def lift_slip_pauses() -> int:
+    """Pauses from our own slips (tab closed, lost page, timeouts) are lifted: they say nothing about the site."""
+    with conn() as c:
+        n = c.execute("""UPDATE site_state SET paused_until=NULL WHERE paused_until IS NOT NULL AND (reason LIKE '%tab was closed%'
+                         OR reason LIKE '%lost the application%' OR reason LIKE '%AI unavailable%' OR reason LIKE '%Navigate back%'
+                         OR reason LIKE '%stopped changing%' OR reason LIKE '%time limit%' OR reason LIKE '%agent stopped%'
+                         OR reason LIKE '%took over%' OR reason LIKE '%set aside%')""").rowcount
+    return n
+
+
 def site_paused(site: str) -> str | None:
     r = rows("SELECT paused_until, reason FROM site_state WHERE site=?", (site,))
     if r and r[0]["paused_until"] and r[0]["paused_until"] > ts():
@@ -590,9 +746,11 @@ def attempts_today(site: str) -> int:
     """Visits counted against a site's daily safety limit. Jobs handed to you because they need YOU (sign in, a
     question only you can answer, a site we don't automate) don't use it up."""
     day = now().date().isoformat()
-    return rows("""SELECT COUNT(*) n FROM events e JOIN applications a ON a.id=e.application_id
+    return rows("""SELECT COUNT(DISTINCT e.application_id) n FROM events e JOIN applications a ON a.id=e.application_id
                    WHERE e.kind='attempt' AND e.ts LIKE ? AND a.channel=?
-                     AND NOT (a.status='needs_you' AND COALESCE(a.need,'') IN ('login','question','manual'))""",
+                     AND NOT (a.status='needs_you' AND COALESCE(a.need,'') IN ('login','question','manual'))
+                     AND NOT (a.status='skipped' AND (a.note LIKE '%closed%' OR a.note LIKE '%weak fit%' OR a.note LIKE 'filtered:%'
+                              OR a.note LIKE '%pays about%' OR a.note LIKE '%not going ahead%' OR a.note LIKE '%by you%'))""",
                 (f"{day}%", site))[0]["n"]
 
 
@@ -614,7 +772,8 @@ def requeue_need(need: str, channel: str | None = None, note: str = "queued agai
     """What you were needed for is done (signed in / answered): put those jobs back in line."""
     with conn() as c:
         cur = c.execute(f"""UPDATE applications SET status='approved', need=NULL, note=?, updated_at=?
-                            WHERE status='needs_you' AND need=? {"AND channel=?" if channel else ""}""",
+                            WHERE status='needs_you' AND need=? {"AND channel=?" if channel else ""}
+                            AND (SELECT COUNT(*) FROM events e WHERE e.application_id=applications.id AND e.kind='attempt') < 2""",
                         (note, ts(), need) + ((channel,) if channel else ()))
         return cur.rowcount
 
