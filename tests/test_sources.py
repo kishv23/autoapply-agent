@@ -60,7 +60,7 @@ def test_new_sites_recognised_and_listed():
     assert channel_for("instahyre") == "instahyre" and channel_for("remotive") == "other"
     rows = {r["key"]: r for r in web.sources_view()}
     assert len(rows) >= 50 and rows["iimjobs"]["kind"] == "portal" and rows["remotive"]["kind"] == "feed"
-    assert not rows["workday"]["auto"] and rows["instahyre"]["auto"]
+    assert rows["workday"]["auto"] and not rows["taleo"]["auto"] and rows["instahyre"]["auto"]
     from autoapply.settings import CONFIG
     assert "glassdoor" in CONFIG["connections"] and CONFIG["ramp"]["channel_caps"]["indeed"] == 10
 

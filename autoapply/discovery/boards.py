@@ -44,11 +44,12 @@ def _resting() -> dict:
     return {k: v for k, v in (db.get_settings().get("board_backoff") or {}).items() if v > t}
 
 
-def run(keywords: list[str] | None = None) -> dict:
+def run(keywords: list[str] | None = None, only_sites: list[str] | None = None) -> dict:
     from jobspy import scrape_jobs
 
     S = CONFIG["search"]
     keywords = keywords or S["keywords"]
+    want = set(only_sites) if only_sites else None   # one portal's agent asks for just its own board
     stats = {"seen": 0, "new": 0, "errors": 0, "resting": []}
     companies = load_companies()
     new_slugs = False
@@ -64,7 +65,7 @@ def run(keywords: list[str] | None = None) -> dict:
     for loc in S["locations"]:
         for kw in keywords:
             resting = _resting()
-            sites = [s for s in loc["sites"] if s not in BROKEN and s not in resting]
+            sites = [s for s in loc["sites"] if s not in BROKEN and s not in resting and (want is None or s in want)]
             if not sites:
                 continue
             try:

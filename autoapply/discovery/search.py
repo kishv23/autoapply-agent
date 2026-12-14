@@ -256,8 +256,15 @@ def role_search(role: str, hosts: list[str] | None = None, per_host: int = 20, t
     return stats
 
 
+GENERIC_ROLES = ["internship", "fresher", "graduate trainee", "entry level", "new grad", "junior", "trainee", "intern"]
+
+
 def watched_roles() -> list[str]:
+    """What the search looks for. No role family picked in Admin > Filters = every role: broad fresher / intern searches."""
     from .. import db
+    from ..filters import all_roles
+    if all_roles():
+        return GENERIC_ROLES
     return db.get_settings().get("watch_roles") or CONFIG.get("role_search", {}).get("default_roles", [])
 
 
@@ -311,3 +318,50 @@ def fill_careers_pages(limit: int = 40) -> int:
         _tasks.progress(f"Finding official careers pages · {r['company']}")
         careers_page(r["company"]); done += 1
     return done
+
+
+def recover_hidden(limit: int = 80) -> dict:
+    """Older searches kept jobs whose only link was a coded Google redirect (google.com/goto?url=...), which the agent
+    can't open. Look each one up again by its title and company, and when the real posting is found (the company's
+    careers page, its job board, or a job site), put the real link in and send it back through the normal checks."""
+    from urllib.parse import urlparse
+    from ..ats_detect import detect
+    from ..sources import site_of
+    from .companies import _site_matches
+    rows = db.rows("""SELECT a.id app_id, j.id jid, j.title, j.company FROM applications a JOIN jobs j ON j.id=a.job_id
+                      WHERE a.status='skipped' AND a.note LIKE '%hidden Google link%' LIMIT ?""", (limit,))
+    out = {"checked": 0, "recovered": 0, "not_found": 0}
+    for r in rows:
+        out["checked"] += 1
+        title = re.split(r"\s+(job in|jobs in|at|\||-|–)\s+", r["title"] or "", maxsplit=1, flags=re.I)[0].strip()
+        company = (r["company"] or "").strip()
+        real_co = company if company and not SITE_WORDS.match(company.replace(" ", "")) else ""
+        try:
+            results = serper(f'"{title}" {real_co} job'.strip(), num=8)
+        except Exception as e:
+            print(f"  ! recover links: {str(e)[:100]}"); break
+        hit = None
+        for res in results:
+            link = res.get("link", "")
+            if not link.startswith("http") or re.search(r"google\.[a-z.]+/", link):
+                continue
+            ats, _ = detect(link)
+            words = [w for w in re.findall(r"[a-z]{4,}", title.lower())][:4]
+            same_title = sum(w in (res.get("title", "") + " " + link).lower() for w in words) >= max(1, len(words) - 1)
+            if same_title and ((ats and ats != "other") or (real_co and _site_matches(real_co, link)) or site_of(link)):
+                hit = (link, ats if ats and ats != "other" else (site_of(link) or "other")); break
+        if not hit:
+            out["not_found"] += 1
+            db.set_status(r["app_id"], "skipped", "not going ahead: the search gave a hidden Google link and the real job page "
+                                                  "could not be found again", force=True)
+            continue
+        link, ats = hit
+        with db.conn() as c:
+            c.execute("UPDATE jobs SET url=?, apply_url=?, ats=? WHERE id=?", (link, link, ats, r["jid"]))
+            c.execute("UPDATE applications SET channel=? WHERE id=?", (ats, r["app_id"]))
+        db.set_status(r["app_id"], "approved", "queued again: found the real job page (" + urlparse(link).netloc + ")", force=True)
+        out["recovered"] += 1
+    if out["recovered"]:
+        db.clean_queue()                          # the usual checks (role, level, location, per-company limit) run again
+    print(f"  hidden Google links: {out['recovered']} real job pages found again, {out['not_found']} not found")
+    return out
