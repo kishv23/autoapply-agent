@@ -111,6 +111,65 @@ def _app_list() -> str:
     return "\n".join(f"{a['id']} | {a['company']} | {a['title']}" for a in apps) or "(none yet)"
 
 
+GENERIC_CO = {"linkedin", "indeed", "naukri", "glassdoor", "shine", "www", "remote", "all", "india", "unstop",
+              "monster", "foundit", "wellfound", "internshala", "", "other", "company", "careers"}
+
+
+def _company_matches(app_id: int, sender: str, subject: str, body: str, email_company: str | None) -> bool:
+    """True only if THIS email is really about the matched application's company (same guard the fallback uses).
+    Stops an email from, say, Horrazon being pinned to an unrelated SmartRecruiters job."""
+    a = db.rows("""SELECT j.company, j.url, j.apply_url FROM applications ap JOIN jobs j ON j.id=ap.job_id WHERE ap.id=?""", (app_id,))
+    if not a:
+        return False
+    a = a[0]
+    comp = db.norm(a["company"] or "")
+    hay = db.norm(f"{sender} {subject} {body[:1500]} {email_company or ''}")
+    squashed = hay.replace(" ", "")
+    if comp and comp not in GENERIC_CO and len(comp) >= 3 and re.search(rf"\b{re.escape(comp)}\b", hay):
+        return True
+    keys = [k for k in db.company_keys(a["company"], a["apply_url"] or a["url"]) if k not in GENERIC_CO]
+    if any(len(k) >= 5 and k in squashed for k in keys):   # a real company key (not "linkedin"/"indeed"/a portal name)
+        return True
+    ec = db.norm(email_company or "")
+    if ec and len(ec) >= 4 and comp and comp not in GENERIC_CO and (ec in comp or comp in ec):
+        return True
+    # sender's domain matches the APPLICATION's company / apply domain (careers@horrazon.in -> a Horrazon job)
+    dom = (sender.split("@")[-1].split(".")[0] if "@" in sender else "").lower()
+    if dom and len(dom) >= 4 and dom not in GENERIC_CO:
+        keys = [k for k in db.company_keys(a["company"], a["apply_url"] or a["url"]) if k not in GENERIC_CO]
+        if (comp and comp not in GENERIC_CO and (dom in comp or comp in dom)) or any(dom == k or (len(k) >= 4 and (dom in k or k in dom)) for k in keys):
+            return True
+    return False
+
+
+def fix_wrong_matches() -> int:
+    """One-time cleanup: an email pinned to the wrong company is unlinked, re-homed to the right company, and the
+    wrongly-flagged application is put back to how it was (e.g. a Horrazon interview wrongly shown under a SmartRecruiters job)."""
+    bad = []
+    for e in db.rows("""SELECT id, application_id, from_addr, subject, snippet, category, company, received_at
+                        FROM emails WHERE application_id IS NOT NULL AND direction='in' AND category != 'other'"""):
+        if not _company_matches(e["application_id"], parseaddr(e["from_addr"])[1], e["subject"] or "", e["snippet"] or "", e["company"]):
+            bad.append(e)
+    affected = set()
+    for e in bad:                                  # phase 1: unlink every wrong email and re-home it to the right company
+        affected.add(e["application_id"])
+        right = record_own_application(e["company"], e["subject"], "applied by you · confirmed by email",
+                                       e["received_at"]) if e["company"] and db.norm(e["company"]) not in GENERIC_CO else None
+        with db.conn() as c:
+            c.execute("UPDATE emails SET application_id=? WHERE id=?", (right, e["id"]))
+        if right and e["category"] in ("acknowledged", "rejected", "assessment", "interview", "offer"):
+            db.set_status(right, e["category"], (e["snippet"] or "")[:200] or None)
+    for wrong in affected:                         # phase 2: a job that lost all its reply emails goes back to how it was
+        if db.rows("""SELECT 1 FROM emails WHERE application_id=? AND category IN
+                      ('acknowledged','rejected','assessment','interview','offer')""", (wrong,)):
+            continue
+        st = db.rows("SELECT status, applied_at FROM applications WHERE id=?", (wrong,))
+        if st and st[0]["status"] in ("acknowledged", "rejected", "assessment", "interview", "offer"):
+            db.set_status(wrong, "applied" if st[0]["applied_at"] else "approved",
+                          "status corrected: an email had been matched to the wrong job", force=True)
+    return len(bad)
+
+
 def _fallback_match(sender: str, subject: str, body: str, include_queued: bool = False):
     """Application whose company this email is about (company name or careers-page name in sender/subject/body)."""
     hay = db.norm(f"{sender} {subject} {body[:1500]}")
@@ -246,6 +305,10 @@ def run_one(email: str, max_messages: int = 100) -> dict:
         if not isinstance(app_id, int) or not db.rows("SELECT 1 FROM applications WHERE id=?", (app_id,)):
             app_id = _fallback_match(parseaddr(sender)[1], subject, body,
                                      include_queued=cat in SENT_PROOF) if cat != "other" else None
+        # GUARD: never pin an email to an application whose company it isn't about (wrong-match protection)
+        if app_id and cat != "other" and not _company_matches(app_id, parseaddr(sender)[1], subject, body, out.get("company")):
+            print(f"  · ignored a wrong match: '{subject[:40]}' -> app {app_id} (company doesn't match)")
+            app_id = None
         if not app_id and cat in SENT_PROOF and out.get("company"):
             # you applied somewhere yourself (or on a portal that sent its own confirmation): track it
             app_id = record_own_application(out.get("company"), out.get("role") or subject,
