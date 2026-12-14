@@ -23,7 +23,34 @@ def safe(name):
 
 
 @safe("discover+score")
+def busy_applying() -> bool:
+    """The agent is sending applications right now (and has jobs it may send): job search waits, so the AI keys and the
+    network all go to applying. Search runs when you're not applying (or when nothing in line may go)."""
+    import time as _t
+    from . import extension_api as X
+    if not AUTO_APPLY.get("on"):
+        return False
+    if X.SESSIONS or _t.time() - X.STATE.get("last_finish", 0) < 180:
+        why = X.STATE.get("why") or ""
+        return not ("none can go now" in why or "no jobs in line" in why) or bool(X.SESSIONS)
+    return False
+
+
+def idle_search():
+    """Every 10 min: if you're not applying and the last search is over an hour old, search now."""
+    import time as _t
+    from . import db, tasks
+    if busy_applying() or tasks.running("search"):
+        return
+    if _t.time() - float(db.get_settings().get("last_search") or 0) > 3600:
+        from .web import search_everything
+        tasks.submit("search", search_everything)
+
+
 def discover_and_score():
+    if busy_applying():
+        print("  search waits: the agent is applying (it runs when you're not)")
+        return {"waiting": "applying"}
     from .discovery import ats, boards, feeds
     from . import scoring
     from .discovery import companies
@@ -62,6 +89,16 @@ def find_companies():
 def hiring_posts():
     from .discovery.search import hiring_posts as hp
     return hp()
+
+
+def agents_discover():
+    """Every ~15 min, when you're not applying: the next portal agent in the rotation mines its own openings, so each
+    portal (LinkedIn, Naukri, Indeed, Internshala, Unstop, YC) fills its own queue instead of only Naukri/Indeed."""
+    import time as _t
+    from . import agents, tasks
+    if busy_applying() or tasks.running("search") or tasks.running("agents"):
+        return
+    tasks.submit("agents", lambda: agents.discover_round(1))
 
 
 AUTO_APPLY = {"on": True}      # the portal's Auto-apply switch (the CLI `run` keeps it on)
@@ -106,6 +143,8 @@ def career_pages_job():
 
 def add_jobs(s):
     s.add_job(discover_and_score, "interval", hours=4, next_run_time=now(), id="discover")
+    s.add_job(idle_search, "interval", minutes=10, id="idle_search")
+    s.add_job(agents_discover, "interval", minutes=15, id="agents_discover")
     s.add_job(career_pages_job, "cron", hour="9,15", minute=10, id="career_pages")
     s.add_job(apply_tick, "interval", minutes=5, id="apply")
     s.add_job(portals_job, "cron", hour="8,13,18", minute=40, id="portals")
@@ -114,7 +153,7 @@ def add_jobs(s):
         s.add_job(find_companies, "cron", hour="9,21", minute=5, id="role_search")
         s.add_job(hiring_posts, "cron", hour="9,17", minute=30, id="hiring_posts")
     if CREDS.exists() or TOKEN.exists() or TOKENS.exists():
-        s.add_job(inbox, "interval", minutes=30, next_run_time=now(), id="inbox")
+        s.add_job(inbox, "interval", minutes=10, next_run_time=now(), id="inbox")
     else:
         print("Gmail not set up yet: inbox tracking is off (README step 5).")
     s.add_job(summary, "cron", hour=21, minute=0, id="summary")
