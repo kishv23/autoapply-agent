@@ -78,8 +78,8 @@ def _queue(job: dict):
     auto = job["ats"] in CONFIG["apply"]["auto_sites"]
     if not auto:
         status, note = "needs_you", f"{job['ats']} isn't auto-applied: apply by hand from the dashboard (one click opens it)"
-    elif ramp.approval_required():
-        status, note = "awaiting_approval", "warm-up period: approve in dashboard"
+    elif ramp.approval_required() or not __import__("autoapply.jobfilters", fromlist=["get"]).get().get("auto_approve", True):
+        status, note = "awaiting_approval", "found by the search agent: approve in Admin to send"
     else:
         status, note = "approved", ""
     with db.conn() as c:

@@ -81,3 +81,17 @@ def test_keka_listing_split_and_your_click_beats_company_limit():
     assert picked and picked[0]["app_id"] == aid                 # 2 already sent there, but you chose it: it goes
     db.clean_queue()
     assert db.rows("SELECT status FROM applications WHERE id=?", (aid,))[0]["status"] == "approved"
+
+
+def test_one_company_failing_does_not_pause_all_of_greenhouse():
+    from autoapply.apply.agent import site_key
+    a = {"ats": "greenhouse", "url": "https://job-boards.greenhouse.io/zinier/jobs/1"}
+    b = {"ats": "greenhouse", "url": "https://job-boards.greenhouse.io/karya/jobs/2"}
+    for _ in range(2):
+        db.site_result(site_key(a), False, "stuck")
+    assert db.site_paused(site_key(a)) and not db.site_paused(site_key(b))
+    assert site_key({"ats": "linkedin", "url": "https://www.linkedin.com/jobs/view/1"}) == "linkedin"   # portals: whole site
+    with db.conn() as c:                                       # an old whole-Greenhouse pause is lifted at start
+        c.execute("INSERT OR REPLACE INTO site_state (site, fail_streak, paused_until, reason) VALUES ('greenhouse', 0, '2999-01-01', 'x')")
+    db.repair()
+    assert not db.site_paused("greenhouse")
