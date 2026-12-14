@@ -32,6 +32,39 @@ def _merge_sources():
     if a.get("auto_sites") in ("all", None):
         manual = set(a.get("manual_sites") or [])
         a["auto_sites"] = [k for k in SOURCES if k not in manual] + ["other"]     # feeds: listing -> employer's form
+    off = set(a.get("off_sites") or [])                  # sites you turned off: never searched, never applied to
+    a["auto_sites"] = [k for k in a["auto_sites"] if k not in off]
+    for k in off:
+        CONFIG["connections"].pop(k, None)
+
+
+def find_only(job: dict) -> str | None:
+    """Sites used to FIND jobs but never to apply on (config apply.find_only_sites, e.g. We Work Remotely: applying
+    there needs a paid account). A job counts as there when its apply link is on that site."""
+    import re as _re
+    from .sources import SOURCES
+    for k in CONFIG["apply"].get("find_only_sites") or ["weworkremotely"]:
+        host = (SOURCES.get(k) or {}).get("host")
+        link = job.get("apply_url") or job.get("url") or ""
+        if host and _re.search(host, link, _re.I):
+            return k
+    return None
+
+
+def off_site(job: dict) -> str | None:
+    """The turned-off site a job belongs to (by its source, careers system or link), if any."""
+    import re as _re
+    from .sources import SOURCES
+    off = set(CONFIG["apply"].get("off_sites") or [])
+    if not off:
+        return None
+    for k in off:
+        if k in (job.get("source"), job.get("ats"), job.get("channel")):
+            return k
+        host = (SOURCES.get(k) or {}).get("host")
+        if host and any(_re.search(host, job.get(f) or "", _re.I) for f in ("url", "apply_url")):
+            return k
+    return None
 
 
 _merge_sources()

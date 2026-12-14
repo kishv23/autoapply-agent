@@ -130,7 +130,7 @@ NEXT: user runs start.bat, Accounts -> Connect portals, Run now -> Find jobs, ap
   CAPTCHA turns never count as stuck; clickable non-button Save/Next (Naukri chat) + Enter fallback; LPA units in
   answers.yaml (current 3.6, expected 8.5); browser window closed -> reopen & continue; robust browser shutdown.
   "bot" renamed "agent" in UI. Sent tracker page (#/tracker) with confirmation proof. Gmail: Google Cloud project
-  your-gcp-project, Gmail API on, consent screen (External/testing), test user you@example.com, desktop client saved
+  autoapply-xxxxxx, Gmail API on, consent screen (External/testing), test user you@example.com, desktop client saved
   to data/gmail_credentials.json -> user clicks Accounts > Gmail > Connect after restart. 34 tests pass.
 - 2026-12-07 19:50: EDGE EXTENSION (in progress): user wants applications in his own Edge window with his logins.
   Plan: extension/ (MV3: background.js orchestrates tabs + screenshots, content.js observes/acts), engine endpoints

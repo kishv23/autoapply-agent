@@ -17,21 +17,23 @@ llm:
   # When a model hits its free daily/minute quota, the bot moves to the next entry in `fallbacks`.
   # Free-tier numbers for your Google project (AI Studio -> Rate limit, checked 2026-12-07):
   #   gemini-3.5-flash-lite 15/min 500/day | gemma-4-31b-it 30/min 14.4K/day (16K tokens/min) | gemini-3.x-flash 20/day
+  # AI: Google Gemini only. Free quotas are per project AND per model, so the agent moves down this list when one
+  # model's daily quota is used: gemini-3.5-flash-lite 500/day, gemini-3.1-flash-lite 500/day, gemma-4-31b-it 14,400/day.
   fast:
-    base_url: https://api.groq.com/openai/v1
-    key_env: GROQ_API_KEY
-    model: openai/gpt-oss-120b
+    base_url: https://generativelanguage.googleapis.com/v1beta/openai/
+    key_env: GEMINI_API_KEY
+    model: gemini-3.5-flash-lite
     fallbacks:
-      - {base_url: "https://api.groq.com/openai/v1", key_env: GROQ_API_KEY, model: openai/gpt-oss-20b}
       - {base_url: "https://generativelanguage.googleapis.com/v1beta/openai/", key_env: GEMINI_API_KEY, model: gemini-3.1-flash-lite}
+      - {base_url: "https://generativelanguage.googleapis.com/v1beta/openai/", key_env: GEMINI_API_KEY, model: gemma-4-31b-it}
   smart:
     base_url: https://generativelanguage.googleapis.com/v1beta/openai/
     key_env: GEMINI_API_KEY
     model: gemini-3.5-flash-lite
     fallbacks:
       - {base_url: "https://generativelanguage.googleapis.com/v1beta/openai/", key_env: GEMINI_API_KEY, model: gemma-4-31b-it}
-      - {base_url: "https://api.groq.com/openai/v1", key_env: GROQ_API_KEY, model: qwen/qwen3.8-27b}
-  max_calls_per_minute: 12         # stay under free-tier per-minute limits
+      - {base_url: "https://generativelanguage.googleapis.com/v1beta/openai/", key_env: GEMINI_API_KEY, model: gemini-3.1-flash-lite}
+  max_calls_per_minute: 14         # per key (= per Gemini project): just under the free 15 a minute
 
 # ---------- What to look for ----------
 search:
@@ -88,6 +90,8 @@ search:
     - manager ii
     - " iii"
   max_years_experience: 1
+  min_monthly_pay_inr: 35000   # skip jobs whose stated pay is below this a month (any currency, converted); unstated pay is fine
+  apply_even_if_not_eligible: false  # true = location / experience don't stop a job (role, level, pay and daily limits still apply)
   auto_refresh_minutes: 360   # opening Jobs searches again if the last search is older than this (saves Serper credits)
   hours_old: 72            # only jobs posted in the last 3 days
   results_per_search: 25
@@ -137,10 +141,15 @@ ramp:
 apply:
   # Sites the agent applies on by itself (you must be logged in to the portals: `python -m autoapply login`).
   # Anything not listed (e.g. workday) goes to "Needs you". Remove a site to make it manual.
-  team: {careers: 4, portal: 1}   # agents working at once: careers pages in parallel; job portals one at a time
+  one_tab: true                    # ONE agent tab: one application at a time, the 5 agents (Prepper, Filler, Writer,
+                                   # Reviewer, Tracker) work on it together; then the same tab goes to the next job
+  max_seconds_per_application: 150 # a form taking longer is set aside (one more try later) so the line keeps moving
+  team: {careers: 3, portal: 1}   # agents working at once: careers pages in parallel; job portals one at a time
   per_company_limit: 2     # at most this many roles at one company in 30 days (best matches first); more looks like spam
   auto_sites: all          # all = every site in autoapply/sources.py (job portals + careers-page systems) + "other"
-  manual_sites: [workday, icims, successfactors, taleo]   # need an account per company: they go to Needs you
+  manual_sites: [icims, successfactors, taleo]   # need an account per company: they go to Needs you (Workday: the agent uses your saved Edge sign-in)
+  off_sites: []            # sites to turn off completely, e.g. [shine]: never searched, never applied to
+  find_only_sites: [weworkremotely]   # used to find jobs only (applying there needs a paid account): the same job elsewhere is applied
   max_steps: 30            # give up on one application after this many screens
   mode: extension          # extension = apply in YOUR Edge window (new tab per job, your logins) via the AutoApply extension
   show_cursor: true        # a visible pointer on the agent's tabs shows what it is doing
